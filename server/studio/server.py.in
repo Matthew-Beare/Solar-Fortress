@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Solar Fortress history API. No electrical or database writes."""
+"""Corona read-only history API for Solar Fortress. No electrical or database writes."""
 import argparse
 import csv
 import datetime as dt

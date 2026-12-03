@@ -1,6 +1,6 @@
-# Solar Fortress
+# Solar Fortress + Corona
 
-A distributed Python energy-management system for Victron MultiPlus-II, SmartShunt and MPPT equipment.
+A distributed Python energy-management system for Victron MultiPlus-II, SmartShunt and MPPT equipment, with two independently deployable applications: **Solar Fortress**, the autonomous electrical controller and local operator console, and **Corona**, the companion server for analytics, forecasting and advanced visualization.
 
 **Source preview — December 2026.** Derived from a running installation, with site information removed. This is not a commissioned or reproducible hardware release. Do not overwrite a working controller with this tree.
 
@@ -8,18 +8,18 @@ A distributed Python energy-management system for Victron MultiPlus-II, SmartShu
 
 | Component | Responsibilities | Runtime |
 | --- | --- | --- |
-| Edge | Sole electrical writer, local SOC and battery maintenance policy, Victron adapter, local operator controls, telemetry and fallback UI | Raspberry Pi / Venus OS |
-| Server | Telemetry ingestion and history, forecast evidence, tariff accounting, NOAA GeoColor, storm planning, advanced Mission Control | Linux server with InfluxDB, Grafana and Prometheus |
+| **Solar Fortress** (`edge/`) | Sole electrical writer, local SOC and battery maintenance policy, Victron adapter, local operator controls, telemetry and fallback UI | Raspberry Pi / Venus OS |
+| **Corona** (`server/`) | Telemetry ingestion and history, forecast evidence, tariff accounting, NOAA GeoColor, storm planning, advanced Mission Control | Linux server with InfluxDB, Grafana and Prometheus |
 | Protocol | Shared authenticated storm-plan contract and bounded map-frame format | Packaged independently into both components |
 
-The edge is autonomous and does not require public Internet access. Server failure or expiry of remote plans must return control to local policy. Hardware commissioning and physical electrical safety limits remain mandatory. The advanced UI currently has a compatibility path through the edge; a fully server-hosted frontend is a target, not a claim of deployed migration. MQTT is experimental, not the production ingestion path.
+Solar Fortress is autonomous and does not require public Internet access. If Corona fails, or its remote plans expire, Solar Fortress returns to applicable local policy. Hardware commissioning and physical electrical safety limits remain mandatory. The advanced UI currently has a compatibility path through the edge; a fully server-hosted frontend is a target, not a claim of deployed migration. MQTT is experimental, not the production ingestion path.
 
 ## Source layout
 
-- `edge/`: controller, Venus integration, existing local dashboard and startup scripts.
-- `server/studio/`: read-only analytics server and its compatibility UI.
-- `server/mission-control/`: current advanced dashboard source and archive page.
-- `server/workers/`: collection, NOAA imagery, forecast, economics and storm workers.
+- `edge/` — **Solar Fortress**: controller, Venus integration, local operator dashboard and startup scripts.
+- `server/studio/` — **Corona**: read-only analytics API and compatibility UI.
+- `server/mission-control/` — **Corona Mission Control**: advanced dashboard source and archive page.
+- `server/workers/` — **Corona**: collection, NOAA imagery, forecast, economics and storm workers.
 - `protocol/`: canonical shared modules.
 - `tools/`: offline source renderer.
 
@@ -50,4 +50,4 @@ For a real installation, supply a private profile and inject the generated edge 
 
 ## Release strategy
 
-Edge and Server are independent artifacts from a single source repository. A private site deployment repository owns release pins, profiles, secrets references, service configuration and rollback. Public source never contains deployment credentials, live telemetry or private installation profiles.
+Solar Fortress and Corona are independent artifacts from a single source repository, with separate intended release tags (`solar-fortress-vX.Y.Z` and `corona-vX.Y.Z`). The directory names `edge/` and `server/` are technical packaging boundaries, not product names. A private site deployment repository owns release pins, profiles, secrets references, service configuration and rollback. Public source never contains deployment credentials, live telemetry or private installation profiles.

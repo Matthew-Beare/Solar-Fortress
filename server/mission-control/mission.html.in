@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
-<title>SOLAR FORTRESS | Mission Control • Live</title>
+<title>CORONA | Solar Fortress Mission Control</title>
 <style>
 
 :root{--bg:#060d17;--side:#090f1b;--panel:#0e1b2b;--panel2:#0d1827;--stroke:#263b53;--strokeSoft:rgba(116,159,201,.14);--muted:#8fa8c0;--white:#edf6ff;--yellow:#ffc956;--teal:#38d9a7;--blue:#49b8ff;--red:#ff737b;--violet:#a392ff;--font:Inter,"Segoe UI",system-ui,-apple-system,sans-serif}
@@ -303,7 +303,7 @@ html,body{min-height:100%}body{background:radial-gradient(ellipse 82% 58% at 64%
 <body><div class="app" id="application">
 <aside class="sidebar"><div class="brand">
 <svg class="crest" viewBox="0 0 48 56" aria-hidden="true"><path d="M5 13L14 17V7L23 11V2L32 11V7L42 13V53H5z" fill="#f4bf60"/><path d="M10 24h7v-6h7v6h6v-6h7v27H10z" fill="#a96d2e"/><path d="M22 37a5 5 0 0 1 10 0v16H22z" fill="#17263a"/><path d="M1 52h46v3H1z" fill="#ffd992"/></svg>
-<div><div class="brandtitle">SOLAR<br><span>FORTRESS</span></div><div class="brandsub">ENERGY COMMAND</div></div></div>
+<div><div class="brandtitle">CORONA</div><div class="brandsub">SOLAR FORTRESS / ANALYTICS</div></div></div>
 <p class="sidecap">CONTROL ROOM</p>
 <nav class="nav" aria-label="Dashboard views">
 <button data-view="overview" class="active" aria-pressed="true"><span class="ico">⌂</span><span class="name">Overview</span></button>
@@ -700,7 +700,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 <div class="inner-header"><div class="eyebrow">ENGINEERING / RECORDED TELEMETRY</div><h2>Historical Analytics</h2><p>Server-side InfluxDB history. Independent of the Pi recorder.</p></div>
 <iframe id="archiveFrame" title="Historical analytics" style="display:block;width:100%;height:900px;border:0;overflow:auto;background:transparent" loading="lazy"></iframe>
 </section>
-<section id="services" class="view view-content"><div class="inner-header"><div class="eyebrow">SOLAR FORTRESS / SERVICES</div><h2>Services</h2></div>
+<section id="services" class="view view-content"><div class="inner-header"><div class="eyebrow">CORONA / SERVICES</div><h2>Services</h2></div>
 <div class="panel panel-pad"><div class="service-links">
 <a href="http://@@SERVER_IPV4@@:3000/">Grafana</a>
 <a href="http://@@SERVER_IPV4@@:8086/">InfluxDB</a>
@@ -723,12 +723,12 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 <div class="sectionhead"><div><h2>Charge controller fleet</h2><p>Individual PV voltage, charging stage, DC current and instantaneous output</p></div></div><div class="panel panel-pad" style="overflow-x:auto"><table class="long-table"><thead><tr><th>MPPT</th><th>STATE</th><th>OUTPUT (W)</th><th>DC CURRENT (A)</th><th>PV VOLTS</th><th>BATTERY VOLTS</th><th>ALL-TIME YIELD</th></tr></thead><tbody id="mpptTableBody"><tr><td colspan="7">Awaiting charge controllers</td></tr></tbody></table></div>
 <div class="sectionhead"><div><h2>Observed state transitions</h2><p>Events detected since page load, not the controller's durable event journal</p></div></div><div class="panel events"><div id="healthEvents"><div class="secondary">No transitions recorded</div></div></div>
 <div id="error" class="error-banner" role="alert" style="margin-top:15px"></div></section>
-<footer class="footbar"><span>✦ SOLAR FORTRESS / MISSION CONTROL · <b>v0.2.8 / SERVER ANALYTICS EDITION</b></span><span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@</span></footer>
+<footer class="footbar"><span>✦ CORONA / SOLAR FORTRESS MISSION CONTROL · <b>v0.2.8 / SERVER ANALYTICS EDITION</b></span><span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@</span></footer>
 </main></div>
 <script>
 (() => {
 'use strict';
-// Solar Fortress Mission Control: READ-ONLY frontend. Never issues equipment commands.
+// Corona Mission Control for Solar Fortress: READ-ONLY frontend. Never issues equipment commands.
 const $ = (id) => document.getElementById(id);
 const TZ = 'America/New_York';
 const METRICS = {

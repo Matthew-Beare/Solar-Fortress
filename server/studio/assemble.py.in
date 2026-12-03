@@ -17,12 +17,12 @@ def mission_page(original):
     original=replace_once(original,"if(id==='analytics'){explorerAutoScroll=true;renderExplorer();}","""if(id==='analytics'){explorerAutoScroll=true;renderExplorer();}
   if(id==='archive'){const frame=$('archiveFrame');if(!frame.getAttribute('src'))frame.src='/archive';}""")
     original=replace_once(original,"v0.2.8 / LIVE EDITION","v0.2.8 / SERVER ANALYTICS EDITION")
-    original=replace_once(original,'<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@</span>','<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@ · <a href="http://@@EDGE_IPV4@@:8080/" style="color:#8fb9d7">Local Pi console</a></span>')
+    original=replace_once(original,'<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@</span>','<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@ · <a href="http://@@EDGE_IPV4@@:8080/" style="color:#8fb9d7">Solar Fortress local console</a></span>')
     original=replace_once(original,'<button data-view="systems"', '<button data-view="services" aria-label="Service Directory" title="Service Directory" aria-pressed="false"><span class="ico">▦</span><span class="name">Services</span></button>\n<button data-view="systems"')
     original=replace_once(original,"id==='archive'?'Historical Analytics':'System Health & Diagnostics'","id==='archive'?'Historical Analytics':id==='services'?'Service Directory':'System Health & Diagnostics'")
-    original=replace_once(original,'<section id="systems" class="view view-content">','''<section id="services" class="view view-content"><div class="inner-header"><div class="eyebrow">SOLAR FORTRESS / SERVICES</div><h2>Services</h2></div>
+    original=replace_once(original,'<section id="systems" class="view view-content">','''<section id="services" class="view view-content"><div class="inner-header"><div class="eyebrow">CORONA / SERVICES</div><h2>Services</h2></div>
 <div class="panel panel-pad"><div class="service-links">
-<a href="http://@@EDGE_IPV4@@:8080/">Mission Control (Local)</a>
+<a href="http://@@EDGE_IPV4@@:8080/">Solar Fortress (Local)</a>
 <a href="http://@@SERVER_IPV4@@:3000/">Grafana</a>
 <a href="http://@@SERVER_IPV4@@:8086/">InfluxDB</a>
 <a href="http://@@SERVER_IPV4@@:19090/">Prometheus</a>
@@ -55,6 +55,9 @@ function renderDecision(){
 }
 refreshObserved();setInterval(refreshObserved,60000);setInterval(renderDecision,1000);
 clock();renderHealth(healthState());renderMiniCharts();renderExplorer();''')
+    original=replace_once(original,"<title>SOLAR FORTRESS | Mission Control • Live</title>","<title>CORONA | Solar Fortress Mission Control</title>")
+    original=replace_once(original,'<div class="brandtitle">SOLAR<br><span>FORTRESS</span></div><div class="brandsub">ENERGY COMMAND</div>','<div class="brandtitle">CORONA</div><div class="brandsub">SOLAR FORTRESS / ANALYTICS</div>')
+    original=replace_once(original,"✦ SOLAR FORTRESS / MISSION CONTROL","✦ CORONA / SOLAR FORTRESS MISSION CONTROL")
     return original
 
 def archive_page(original):

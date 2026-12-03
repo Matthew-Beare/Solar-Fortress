@@ -22,7 +22,7 @@ jobs:
           python-version: '3.11'
       - name: Render and compile the example source
         run: python tools/render_source.py --profile config/site.example.json --output build/example
-      - name: Edge network and storm policy tests
+      - name: Solar Fortress network and storm policy tests
         working-directory: build/example/edge/src
         run: |
           python -m unittest test_site_network

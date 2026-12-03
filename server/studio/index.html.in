@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Solar Fortress · Analytics</title>
+<title>Corona · Solar Fortress Analytics</title>
 <style>
 :root{color-scheme:dark;--bg:#10141b;--panel:#191f28;--edge:#2c3543;--text:#e6edf5;--muted:#93a2b5;--gold:#f2c46d;--green:#65d9b0;--blue:#72c9f5}
 *{box-sizing:border-box}body{margin:0;font:14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
@@ -12,7 +12,7 @@ main{max-width:1600px;margin:auto;padding:26px 32px 48px}.sectionhead{display:fl
 @media(max-width:850px){header{padding:18px 16px}.brand{gap:9px}h1{font-size:16px}main{padding:18px 14px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.charts{grid-template-columns:1fr}.card{padding:14px}.value{font-size:28px}.sectionhead{align-items:start;flex-direction:column}.status{max-width:130px}.metricgroup .groupname{width:100%}}
 </style></head>
 <body>
-<header><div class="brand"><svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="#e2bb70"/><path fill="#151a22" d="M9 28h22v-3l-3-3V12h-4v4h-3v-4h-4v4h-3v-4h-3v10l-2 3z"/><path d="M18 28v-6h4v6" fill="#e2bb70"/></svg><div><h1>SOLAR FORTRESS</h1><small>@@SITE_NAME_UPPER@@ / ENERGY INTELLIGENCE</small></div></div><div class="status"><span class="dot" id="dot"></span><span id="connection">Connecting</span></div></header>
+<header><div class="brand"><svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="#e2bb70"/><path fill="#151a22" d="M9 28h22v-3l-3-3V12h-4v4h-3v-4h-4v4h-3v-4h-3v10l-2 3z"/><path d="M18 28v-6h4v6" fill="#e2bb70"/></svg><div><h1>CORONA</h1><small>@@SITE_NAME_UPPER@@ / ENERGY INTELLIGENCE</small></div></div><div class="status"><span class="dot" id="dot"></span><span id="connection">Connecting</span></div></header>
 <main>
 <div class="sectionhead"><div><div class="eyebrow">Live overview</div><h2>Energy at a glance</h2><p>Current electrical measurements · independently controlled by Venus OS</p></div><nav class="links"><a href="http://@@EDGE_IPV4@@:8080/">Local Mission Control</a><a href="http://@@SERVER_IPV4@@:3000/">Engineering diagnostics</a></nav></div>
 <div class="kpis">
