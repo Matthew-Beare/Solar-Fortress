@@ -1,5 +1,7 @@
 # Solar Fortress
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Autonomous energy management, distributed telemetry and predictive solar analytics for Victron power systems.**
 
 Solar Fortress is a working residential energy-management project built around an autonomous Raspberry Pi running Venus OS, extended by supporting Linux server infrastructure called Corona. It integrates a Victron MultiPlus-II inverter/charger, SmartShunt and multiple MPPT charge controllers to monitor electrical conditions, manage battery reserves and provide a unified view of system performance.
@@ -138,14 +140,20 @@ The example profile contains synthetic installation values and is intended only 
 
 This is a source preview, not a turnkey hardware installer. Production deployment requires a private installation profile, approved dependency versions, service definitions, credentials, verified electrical limits and a tested rollback path. The modified MK3 vendor library is withheld pending redistribution-license review. The existing implementation targets US ZIP-based forecasts, Eastern time, four MPPT identifiers and a BrightRidge tariff integration; broader compatibility remains unverified.
 
-Do not use the example configuration to control live electrical equipment. No new application license grant is made by this preview; third-party notices and existing rights apply.
+Do not use the example configuration to control live electrical equipment.
 
 ## Safety and liability disclaimer
 
-This project is experimental software shared for educational, research and development purposes. It is provided **AS IS**, without warranties of any kind, express or implied, including merchantability, fitness for a particular purpose, reliability or safety. It has not been certified as a safety-rated control system.
+This project is experimental software released under the [MIT License](LICENSE). It is provided **AS IS**, without warranty, as stated in that license. It has not been certified as a safety-rated control system.
 
 The software can influence equipment connected to hazardous electrical voltages and high-current battery systems. Incorrect installation, settings, software defects, hardware faults or unexpected operating conditions may cause fire, electric shock, equipment damage, battery damage, loss of power, serious injury or death. Do not rely on this software as a substitute for independent electrical protection, manufacturer requirements, BMS protections, applicable electrical codes or qualified professional assessment.
 
 You are responsible for evaluating the software, ensuring compatibility with your equipment, configuring safe limits, obtaining qualified assistance as necessary, and validating all behavior before connecting it to live equipment. Do not deploy untested changes or bypass hardware safety mechanisms.
 
-To the fullest extent permitted by applicable law, the author and contributors disclaim liability for any injury, loss, damage, expense or other claim arising from the use, misuse, modification, deployment or inability to use this software. Use is entirely at your own risk. Nothing in this notice excludes liability that cannot lawfully be excluded. This notice does not grant a software license.
+To the fullest extent permitted by applicable law, the author and contributors disclaim liability for any injury, loss, damage, expense or other claim arising from the use, misuse, modification, deployment or inability to use this software. Use is entirely at your own risk. Nothing in this notice excludes liability that cannot lawfully be excluded. These safety warnings supplement the MIT License without restricting the permissions it grants.
+
+## License
+
+The original project software and documentation, including Solar Fortress, Corona and the shared protocol, are released under the [MIT License](LICENSE). You are free to use, modify, redistribute and commercially use the software under its terms, including in proprietary projects, provided the required copyright and license notices are retained. There is no requirement to publish your modifications.
+
+Third-party code, dependencies, data and assets remain subject to their respective licenses and notices. See [third-party notices](THIRD_PARTY_NOTICES.md). Private installation configuration, credentials and infrastructure are not included in this public release.
