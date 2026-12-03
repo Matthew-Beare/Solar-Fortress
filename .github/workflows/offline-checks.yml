@@ -1,0 +1,37 @@
+name: Offline source checks
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Render and compile the example source
+        run: python tools/render_source.py --profile config/site.example.json --output build/example
+      - name: Edge network and storm policy tests
+        working-directory: build/example/edge/src
+        run: |
+          python -m unittest test_site_network
+          python test_storm_control.py
+      - name: Shared protocol parity
+        run: |
+          cmp build/example/protocol/storm_protocol.py build/example/edge/src/storm_protocol.py
+          cmp build/example/protocol/storm_protocol.py build/example/server/workers/solar-node-storm/storm_protocol.py
+          cmp build/example/protocol/map_assets.py build/example/edge/src/map_assets.py
+          cmp build/example/protocol/map_assets.py build/example/server/studio/map_assets.py
+          cmp build/example/protocol/map_assets.py build/example/server/workers/solar-node-map-v4/map_assets.py
+          cmp build/example/server/studio/mode_accounting.py build/example/server/workers/solar-node-mode-materialized.py
