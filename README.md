@@ -1,5 +1,8 @@
 # Solar Fortress
 
+> [!WARNING]
+> **Experimental electrical-control software.** Incorrect operation or configuration can damage equipment, cause fire or electric shock, or result in loss of power, serious injury or death. Use at your own risk. Read the [safety and liability disclaimer](#safety-and-liability-disclaimer) before attempting any deployment.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Autonomous energy management, distributed telemetry and predictive solar analytics for Victron power systems.**
@@ -11,9 +14,6 @@ The central design goal is resilience: electrical control remains local, while C
 **Current status:** Operating installation with a publicly available source preview. Production source was reconciled in December 2026. Portable deployment packaging and additional hardware validation are in progress.
 
 **Technology:** Python · Linux · Venus OS · D-Bus · Victron MK3 · Proxmox · InfluxDB · Prometheus · Grafana · HTML/CSS/JavaScript · GitHub Actions
-
-> [!WARNING]
-> **Experimental electrical-control software.** Incorrect operation or configuration can damage equipment, cause fire or electric shock, or result in loss of power, serious injury or death. Use at your own risk. Read the [safety and liability disclaimer](#safety-and-liability-disclaimer) before attempting any deployment.
 
 ## Mission Control
 
