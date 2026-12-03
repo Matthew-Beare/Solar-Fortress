@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""One-minute signed config/plan exchange and actual charge-cycle sampler."""
+import datetime as dt,hmac,json,os,secrets,sqlite3,subprocess,sys,time,urllib.request
+from pathlib import Path
+import economics as e
+import storm_protocol as p
+import storm_planner as w
+KEY=Path("/etc/@@SERVICE_NAMESPACE@@/telegram-sync.key")
+URL="http://@@EDGE_IPV4@@:8080"
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kw):return None
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+def fetch(req):
+    with OPENER.open(req,timeout=8) as r:
+        data=r.read(65537)
+        if len(data)>65536:raise ValueError("Oversize response")
+        return data,r.headers
+def sample():
+    data,_=fetch(urllib.request.Request(URL+"/api/status"));v=json.loads(data)
+    if v.get("victron_connected") is not True or v.get("controller_running") is not True:raise ValueError("Telemetry unavailable")
+    stamp=v.get("timestamp")
+    if not isinstance(stamp,str):raise ValueError("Missing timestamp")
+    try:
+        parsed=dt.datetime.fromisoformat(stamp.replace("Z","+00:00"))
+        if parsed.tzinfo is None:raise ValueError("Missing timezone")
+        t=parsed.timestamp()
+    except ValueError:
+        text,zone=stamp.rsplit(" ",1);offset={"EST":-5,"EDT":-4}[zone]
+        t=dt.datetime.strptime(text,"%Y-%m-%d %I:%M:%S %p").replace(tzinfo=dt.timezone(dt.timedelta(hours=offset))).timestamp()
+    if not -5<=time.time()-t<=30:raise ValueError("Stale sample")
+    soc,age,charging=v.get("soc"),v.get("last_full_charge_seconds"),v.get("grid_charging")
+    if not p.number(soc) or not 0<=soc<=100:raise ValueError("Invalid SOC")
+    e.atomic(w.ROOT/"current-soc.json",{"stamp":t,"soc":soc})
+    if not p.number(age) or age<0 or type(charging) is not bool:raise ValueError("Missing full-event or charging telemetry")
+    if type(v.get("ac_connected")) is not bool:raise ValueError("AC connection telemetry unavailable")
+    charging=charging and v["ac_connected"]
+    with sqlite3.connect(str(w.ROOT/"charge-history.sqlite3"),timeout=5) as conn:
+        conn.execute("create table if not exists samples(stamp real primary key,soc real not null,charging integer not null,full_age real not null)")
+        conn.execute("insert or ignore into samples values(?,?,?,?)",(t,soc,int(charging),age))
+        conn.execute("delete from samples where stamp<?",(time.time()-365*86400,))
+def exchange(plan,rev,summary):
+    k=p.key(KEY);stamp=int(time.time());nonce=secrets.token_hex(16);body=p.encode({"plan":plan,"applied_revision":rev,"summary":summary})
+    req=urllib.request.Request(URL+"/api/storm-sync",data=body,headers={"Content-Type":"application/json","X-Solar-Time":str(stamp),"X-Solar-Nonce":nonce,"X-Solar-Signature":p.mac(k,"request",stamp,nonce,body)},method="POST")
+    response,headers=fetch(req)
+    if not hmac.compare_digest(p.mac(k,"response",stamp,nonce,response),headers.get("X-Solar-Signature","")):raise ValueError("Bad response signature")
+    v=json.loads(response);cfg=p.validate(v["config"])
+    if p.revision(cfg)!=v["revision"] or type(v["actuation_enabled"]) is not bool:raise ValueError("Invalid shadow response")
+    return cfg,v
+def make_plan(summary,cfg):
+    now=time.time()
+    if not cfg["enabled"] or summary.get("config_revision")!=p.revision(cfg) or summary.get("expires_at",0)<=now:return None
+    mode=summary.get("recommended_mode")
+    if mode not in ("normal","storm_precharge","storm_hold"):return None
+    if mode=="normal" and not summary.get("forecast_complete"):return None
+    if mode!="normal" and not summary.get("incident"):return None
+    return {"revision":p.revision(cfg),"generated_at":summary["generated_at"],"expires_at":summary["expires_at"],"mode":mode,
+            "charge_start":summary.get("charge_start"),"recovery_until":summary.get("recovery_until"),"incident":summary.get("incident","")}
+def summary_fields(summary):
+    return {**summary.get("learning",{}),"forecast_location":summary.get("forecast_location",""),"location_error":summary.get("location_error","")}
+def sample_job():
+    try:
+        sample();print("PASS: fresh charge-history sample",flush=True);return 0
+    except Exception as ex:
+        print("WARN: charge sampling "+type(ex).__name__+": "+str(ex)[:120],flush=True);return 1
+
+def main():
+    os.umask(0o077)
+    if "--sample" in sys.argv:return sample_job()
+    sample_job()
+    cfg=w.config();summary=e.read(w.PUBLIC,{});learn=summary_fields(summary)
+    nextcfg,v=exchange(make_plan(summary,cfg),summary.get("config_revision"),learn)
+    changed=nextcfg!=cfg
+    if changed:e.atomic(w.CONFIG,nextcfg)
+    now=time.time()
+    rc=0
+    if changed or summary.get("config_revision")!=p.revision(nextcfg) or summary.get("expires_at",0)<=now or now-summary.get("generated_at",0)>=nextcfg["forecast_poll_minutes"]*60:
+        # Existing timer is replaced by this one-minute scheduler. No overlapping forecasts.
+        rc=subprocess.run([sys.executable,str(Path(__file__).with_name("storm_planner.py"))],timeout=150).returncode
+    summary=e.read(w.PUBLIC,{})
+    if summary.get("config_revision")==p.revision(nextcfg):
+        recent=e.read(w.ROOT/"current-soc.json",{})
+        soc=recent.get("soc") if 0<=time.time()-recent.get("stamp",0)<150 else None
+        summary.setdefault("learning",{})["estimated_hours"]=p.estimate(nextcfg,soc)
+        e.atomic(w.PUBLIC,summary,0o644)
+    plan=make_plan(summary,nextcfg)
+    _,v=exchange(plan,summary.get("config_revision"),summary_fields(summary))
+    if plan is not None and v.get("accepted_plan")!=plan:raise RuntimeError("Plan readback mismatch")
+    print("PASS: signed configuration/plan round trip; "+("plan accepted" if plan else "no valid plan")+"; local actuation "+("commissioned" if v["actuation_enabled"] else "not commissioned"),flush=True)
+    return rc
+if __name__=="__main__":sys.exit(main())

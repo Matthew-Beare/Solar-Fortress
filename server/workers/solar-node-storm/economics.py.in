@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""SmartSolar daily harvest and estimated retail value. No electrical control."""
+import csv,datetime as dt,decimal,hashlib,io,json,math,os,re,sys,time,urllib.parse,urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ=ZoneInfo("America/New_York")
+UTC=dt.timezone.utc
+SOURCE="https://brightridge.com/residential-services/billing-payment/electric-rates/"
+ROOT=Path("/var/lib/@@SERVICE_NAMESPACE@@-economics")
+CONFIG=Path("/etc/@@SERVICE_NAMESPACE@@/economics.json")
+PUBLIC=Path("/var/lib/@@SERVICE_NAMESPACE@@-economics/public/summary.json")
+BUCKET="solar-economics"
+ORG="solar-fortress"
+MEASUREMENT="panel_harvest_day"
+MAX_KWH=1000
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+class Table(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True);self.tables=[];self.table=None;self.row=None;self.cell=None
+    def handle_starttag(self,tag,attrs):
+        if tag=="table":self.table=[]
+        elif tag=="tr" and self.table is not None:self.row=[]
+        elif tag in ("td","th") and self.row is not None:self.cell=[]
+    def handle_data(self,data):
+        if self.cell is not None:self.cell.append(data)
+    def handle_endtag(self,tag):
+        if tag in ("td","th") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split()));self.cell=None
+        elif tag=="tr" and self.row is not None:
+            self.table.append(self.row);self.row=None
+        elif tag=="table" and self.table is not None:
+            self.tables.append(self.table);self.table=None
+def rates_from_html(raw):
+    parser=Table();parser.feed(raw.decode("utf-8"))
+    wanted=["date","base service","kwh charge","fca","dcra","total kwh charge"]
+    matches=[t for t in parser.tables if t and [v.lower() for v in t[0]]==wanted]
+    if len(matches)!=1:raise ValueError("Residential tariff table missing or ambiguous")
+    out={}
+    for row in matches[0][1:]:
+        if len(row)!=6:raise ValueError("Unexpected tariff row")
+        month=dt.datetime.strptime(row[0],"%B %Y").strftime("%Y-%m")
+        vals=[]
+        for s in row[1:]:
+            if not re.fullmatch(r"\$?-?\d+(?:\.\d{1,6})?",s):raise ValueError("Invalid tariff number")
+            vals.append(decimal.Decimal(s.lstrip("$")))
+        fee,base,fca,dcra,total=vals
+        if not 0<=fee<=200 or not 0<=base<=1 or not -1<=fca<=1 or not -1<=dcra<=1 or not decimal.Decimal("0.01")<=total<=decimal.Decimal("1.00") or abs(base+fca+dcra-total)>decimal.Decimal("0.00001"):raise ValueError("Tariff arithmetic or bounds failed")
+        value=dict(zip(("fixed_usd","base","fca","dcra","usd_per_kwh"),map(float,vals)))
+        if month in out and out[month]!=value:raise ValueError("Conflicting tariff")
+        out[month]=value
+    if not out:raise ValueError("Empty tariff")
+    return out
+def request(url,token=None,data=None,limit=16*1024*1024,timeout=30,content_type="application/json",method=None):
+    headers={"Accept":"application/json, text/csv, text/html","User-Agent":"SolarFortress/1.0"}
+    if "/api/v2/query" in url:headers["Accept"]="application/csv"
+    if token:headers["Authorization"]="Token "+token
+    if data is not None:headers["Content-Type"]=content_type
+    with opener.open(urllib.request.Request(url,data=data,headers=headers,method=method),timeout=timeout) as r:
+        raw=r.read(limit+1)
+    if len(raw)>limit:raise ValueError("Response exceeds bound")
+    return raw
+def atomic(path,obj,mode=0o600):
+    import tempfile
+    fd,tmp=tempfile.mkstemp(prefix=".economics-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            os.fchmod(f.fileno(),mode);json.dump(obj,f,allow_nan=False);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+        d=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(d)
+        finally:os.close(d)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+def read(path,default):
+    try:return json.loads(path.read_text())
+    except FileNotFoundError:return default
+def influx_path(path,params={}):return "http://127.0.0.1:8086"+path+("?" + urllib.parse.urlencode(params) if params else "")
+
+def find_bucket(api,org,name):
+    """List by organization, not name: OSS returns 404 for an absent named bucket."""
+    found=[]
+    for offset in range(0,10000,100):
+        path="/api/v2/buckets?"+urllib.parse.urlencode({"orgID":org,"limit":100,"offset":offset})
+        result=api(path)
+        buckets=result["buckets"]
+        if not isinstance(buckets,list):raise RuntimeError("Invalid bucket inventory")
+        for b in buckets:
+            if b.get("name")==name:
+                if b.get("orgID")!=org or not b.get("id"):raise RuntimeError("Unexpected bucket identity")
+                found.append(b)
+        if len(buckets)<100:break
+    else:raise RuntimeError("Bucket inventory exceeds safety bound")
+    if len(found)>1:raise RuntimeError("Ambiguous bucket")
+    return found[0] if found else None
+
+def rows(raw):
+    header=None
+    for r in csv.reader(io.StringIO(raw.decode())):
+        if not r or r[0].startswith("#"):continue
+        if "_time" in r:header=r;continue
+        if header and len(r)==len(header):yield dict(zip(header,r))
+def epoch(x):return dt.datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
+def iso(x):return dt.datetime.fromtimestamp(x,UTC).isoformat().replace("+00:00","Z")
+def number(x):
+    try:v=float(x);return v if math.isfinite(v) else None
+    except (ValueError,TypeError):return None
+def query(cfg,flux,token="read_token"):
+    return list(rows(request(influx_path("/api/v2/query",{"org":ORG}),cfg[token],json.dumps({"query":flux,"type":"flux"}).encode())))
+def write(cfg,lines):
+    if lines:request(influx_path("/api/v2/write",{"org":ORG,"bucket":BUCKET,"precision":"s"}),cfg["write_token"],("\n".join(lines)+"\n").encode(),content_type="text/plain")
+def line(measurement,fields,stamp,tags=""):
+    parts=[]
+    for k,v in fields.items():
+        if isinstance(v,str):parts.append(k+"="+json.dumps(v,ensure_ascii=True))
+        elif type(v) is bool:parts.append(k+"="+str(v).lower())
+        elif type(v) in (int,float) and math.isfinite(v):parts.append(k+"="+str(float(v)))
+        else:raise ValueError("Invalid line field")
+    return measurement+tags+" "+",".join(parts)+" "+str(int(stamp))
+def refresh_rates(cfg,cache,now,force=False):
+    local=dt.datetime.fromtimestamp(now,TZ)
+    # Scheduled attempts on the first and 14th; also initialize immediately.
+    slot=local.strftime("%Y-%m")+"-"+("14" if local.day>=14 else "01")
+    if not force and cache.get("slot")==slot and local.strftime("%Y-%m") in cache.get("rates",{}):return cache
+    raw=request(SOURCE,limit=3*1024*1024,timeout=20)
+    rates=rates_from_html(raw)
+    month=local.strftime("%Y-%m")
+    if month not in rates:raise ValueError("Current month not published")
+    digest=hashlib.sha256(raw).hexdigest()
+    # Preserve every observed publication snapshot, even when rates unchanged.
+    entries=[]
+    for m,rate in rates.items():
+        entries.append(line("utility_rate_observed",{**rate,"source":SOURCE,"document_sha256":digest},now,",utility=brightridge,rate_class=RS122,month="+m))
+    write(cfg,entries)
+    updated={"rates":{**cache.get("rates",{}),**rates},"slot":slot,"checked_at":now,"source":SOURCE,"sha256":digest}
+    atomic(ROOT/"tariffs.json",updated)
+    return updated
+
+def midnight(day):
+    return int(dt.datetime.combine(day,dt.time.min,TZ).timestamp())
+def day_for(t):
+    return dt.datetime.fromtimestamp(t,TZ).date()
+def harvest(cfg,day,now):
+    a=midnight(day);b=min(midnight(day+dt.timedelta(days=1)),now+1)
+    if b<=a:return None
+    flux=('from(bucket:"solar") |> range(start:'+iso(a)+',stop:'+iso(b)+')'
+          +' |> filter(fn:(r)=>r._measurement=="solar" and r.source=="venus" and r._field=="solar_today_yield") |> group() |> max()')
+    result=query(cfg,flux,"raw_token")
+    if not result:return None
+    if len(result)!=1:raise RuntimeError("Unexpected daily harvest series")
+    v=number(result[0].get("_value"))
+    if v is None or not 0<=v<=MAX_KWH:raise ValueError("Invalid daily panel harvest")
+    return v
+def history(cfg):
+    flux=('from(bucket:"'+BUCKET+'") |> range(start:0) |> filter(fn:(r)=>r._measurement=="'+MEASUREMENT+'" and r.site=="@@SITE_SLUG@@" and r._field=="pv_kwh") |> group() |> sort(columns:["_time"])')
+    result={}
+    for row in query(cfg,flux):
+        t=int(epoch(row["_time"]));v=number(row.get("_value"))
+        day=day_for(t)
+        if t!=midnight(day) or v is None or not 0<=v<=MAX_KWH:raise RuntimeError("Invalid retained harvest")
+        result[day]=max(result.get(day,0),v)
+    return result
+def amount(v,rate):
+    return float(decimal.Decimal(str(v))*decimal.Decimal(str(rate["usd_per_kwh"])))
+def totals(days,rates,start,end):
+    selected={d:v for d,v in days.items() if start<=d<=end}
+    missing=[str(d) for d in selected if d.strftime("%Y-%m") not in rates]
+    return {"pv_kwh":round(sum(selected.values()),4) if selected else None,
+            "estimated_savings_usd":round(sum(amount(v,rates[d.strftime("%Y-%m")]) for d,v in selected.items()),6) if selected and not missing else None,
+            "recorded_days":len(selected),"unpriced_days":len(missing),"start":str(start),"end":str(end)}
+def main():
+    import fcntl
+    cfg=read(CONFIG,None)
+    if not cfg:raise RuntimeError("Economics credentials not provisioned")
+    with (ROOT/"worker.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        run(cfg)
+def run(cfg):
+    now=int(time.time());today=day_for(now);cache=read(ROOT/"tariffs.json",{})
+    if "--tariffs-only" in sys.argv:
+        refresh_rates(cfg,cache,now);print("PASS: BrightRidge tariff recorded");return
+    checkpoint=read(ROOT/"checkpoint.json",{})
+    # Retry a missing scheduled tariff once per day. Successful checks only on
+    # the first and 14th or the first run after those dates if offline.
+    slot=today.strftime("%Y-%m")+"-"+("14" if today.day>=14 else "01")
+    attempt=read(ROOT/"tariff-attempt.json",{})
+    if cache.get("slot")!=slot and attempt.get("date")!=str(today):
+        atomic(ROOT/"tariff-attempt.json",{"date":str(today)})
+        try:cache=refresh_rates(cfg,cache,now)
+        except Exception as exc:print("WARN: official tariff refresh failed ("+type(exc).__name__+"); cached published months only",flush=True)
+    days=history(cfg)
+    start=today-dt.timedelta(days=29)
+    if checkpoint.get("last_date"):
+        start=max(start,min(today-dt.timedelta(days=1),dt.date.fromisoformat(checkpoint["last_date"])))
+    if "--backfill" in sys.argv:start=today-dt.timedelta(days=29)
+    changed=set()
+    for i in range((today-start).days+1):
+        day=start+dt.timedelta(days=i)
+        value=harvest(cfg,day,now)
+        if value is not None and (day not in days or value>days[day]):
+            days[day]=value;changed.add(day)
+    rates=cache.get("rates",{})
+    # Reprice all retained days after a tariff revision. Never lose recorded
+    # energy when raw telemetry expires or a daily counter temporarily resets.
+    revision=cache.get("sha256")
+    if checkpoint.get("tariff_sha256")!=revision:changed.update(days)
+    for day in sorted(changed):
+        value=days[day];rate=rates.get(day.strftime("%Y-%m"))
+        fields={"pv_kwh":value,"priced":bool(rate)}
+        if rate:fields.update(estimated_savings_usd=amount(value,rate),usd_per_kwh=rate["usd_per_kwh"])
+        write(cfg,[line(MEASUREMENT,fields,midnight(day),",site=@@SITE_SLUG@@")])
+    if not days:raise RuntimeError("No recorded panel harvest yet")
+    first=min(days)
+    starts={"daily":today,"weekly":today-dt.timedelta(days=today.weekday()),"monthly":today.replace(day=1),"all_time":first}
+    periods={k:totals(days,rates,d,today) for k,d in starts.items()}
+    points=[]
+    for name,v in periods.items():
+        fields={k:x for k,x in v.items() if type(x) in (float,int)}
+        fields["priced"]=v["estimated_savings_usd"] is not None
+        points.append(line("panel_harvest_summary",fields,now,",site=@@SITE_SLUG@@,period="+name))
+    write(cfg,points)
+    public={"generated_at":now,"timezone":"America/New_York","rate":rates.get(today.strftime("%Y-%m")),"rate_month":today.strftime("%Y-%m"),"tariff_checked_at":cache.get("checked_at"),"source":SOURCE,"first_recorded_day":str(first),"periods":periods}
+    atomic(PUBLIC,public,0o644)
+    atomic(ROOT/"checkpoint.json",{"last_date":str(today),"tariff_sha256":revision})
+    print("PASS: retained panel harvest, daily/weekly/monthly/all-time value updated; "+str(len(days))+" recorded days")
+if __name__=="__main__":
+    try:main()
+    except Exception as exc:
+        print("STOP: panel accounting "+type(exc).__name__,file=sys.stderr);sys.exit(1)

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Cache NOAA STAR Southeast GeoColor frames; no scientific data or DB writes."""
+import base64,datetime as dt,io,json,os,re,tempfile,time
+from pathlib import Path
+from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
+from PIL import Image
+BASE="https://cdn.star.nesdis.noaa.gov/GOES19/ABI/SECTOR/se/GEOCOLOR/"
+CACHE=Path("/var/lib/@@SERVICE_NAMESPACE@@-clouds/geocolor.json")
+REV="noaa-goes19-se-geocolor-v1"
+MAX_CACHE=1100*1024
+MAX_JPEG=132*1024
+PAT=re.compile(rb'(?<![0-9])(\d{11})_GOES19-ABI-se-GEOCOLOR-1200x1200\.jpg')
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*a,**k):return None
+OPENER=build_opener(ProxyHandler({}),NoRedirect())
+def get(url,limit,kind):
+    with OPENER.open(Request(url,headers={"User-Agent":"Solar-Fortress/1.0","Accept":kind}),timeout=20) as r:
+        if r.status!=200 or r.headers.get_content_type()!=kind:raise RuntimeError("Unexpected NOAA response")
+        b=r.read(limit+1)
+    if len(b)>limit:raise RuntimeError("Oversize NOAA response")
+    return b
+def select(raw,now):
+    out={}
+    for m in PAT.finditer(raw):
+        try:
+            stamp=m[1].decode()
+            d=dt.datetime.strptime(stamp,"%Y%j%H%M").replace(tzinfo=dt.timezone.utc)
+            if d.strftime("%Y%j%H%M")!=stamp:continue
+            t=int(d.timestamp())
+        except ValueError:continue
+        if 0<=now-t<=7200:out[t]=m[0].decode()
+    chosen=[]
+    for t in sorted(out,reverse=True):
+        if not chosen or chosen[-1]-t>=540:chosen.append(t)
+        if len(chosen)==6:break
+    if len(chosen)<2 or now-chosen[0]>2700:raise RuntimeError("No fresh GeoColor sequence")
+    return [(t,out[t]) for t in reversed(chosen)]
+def encode(raw):
+    with Image.open(io.BytesIO(raw)) as im:
+        if im.format!="JPEG" or im.size!=(1200,1200):raise RuntimeError("Unexpected NOAA frame format")
+        im=im.convert("RGB")
+        for size in (1000,900,800,720):
+            scaled=im.resize((size,size),Image.Resampling.LANCZOS)
+            for quality in (85,76,67,58):
+                b=io.BytesIO();scaled.save(b,"JPEG",quality=quality,optimize=True)
+                if len(b.getvalue())<=MAX_JPEG:return base64.b64encode(b.getvalue()).decode("ascii")
+    raise RuntimeError("Cannot fit image budget")
+def atomic(data):
+    fd,p=tempfile.mkstemp(prefix=".geocolor-",dir=CACHE.parent)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            os.fchmod(f.fileno(),0o644);f.write(data);f.flush();os.fsync(f.fileno())
+        os.replace(p,CACHE)
+    finally:
+        if os.path.exists(p):os.unlink(p)
+def collect():
+    now=time.time()
+    seq=select(get(BASE,8*1024*1024,"text/html"),now)
+    old={}
+    try:
+        with CACHE.open("rb") as f:raw=f.read(MAX_CACHE+1)
+        if len(raw)<=MAX_CACHE:old=json.loads(raw)
+    except (OSError,ValueError):pass
+    frames={x["epoch"]:x for x in old.get("frames",[]) if old.get("revision")==REV and isinstance(x.get("jpeg"),str) and len(x["jpeg"])<=((MAX_JPEG+2)//3)*4}
+    for t,key in reversed(seq):
+        if t in frames:continue
+        try:
+            frames[t]={"epoch":t,"jpeg":encode(get(BASE+key,4*1024*1024,"image/jpeg"))}
+            print("GeoColor scan",t,"encoded bytes",len(frames[t]["jpeg"]),flush=True)
+        except (OSError,ValueError,RuntimeError) as e:print("Scan unavailable",t,type(e).__name__,str(e)[:150],flush=True)
+    if seq[-1][0] not in frames:raise RuntimeError("Newest GeoColor unavailable")
+    chosen=[frames[t] for t,_ in seq if t in frames and 0<=time.time()-t<=7200]
+    if len(chosen)<2:raise RuntimeError("Insufficient frames for playback")
+    raw=json.dumps({"revision":REV,"sector":"Southeast","frames":chosen},separators=(",",":")).encode()
+    if len(raw)>MAX_CACHE:raise RuntimeError("Cache exceeds budget")
+    atomic(raw);print("PASS: GeoColor frames=%d cache bytes=%d"%(len(chosen),len(raw)),flush=True)
+def test():
+    now=dt.datetime(2026,11,27,1,0,tzinfo=dt.timezone.utc).timestamp()
+    names=b" ".join((dt.datetime.fromtimestamp(now-600*i,dt.timezone.utc).strftime("%Y%j%H%M")+"_GOES19-ABI-se-GEOCOLOR-1200x1200.jpg").encode() for i in range(6))
+    assert len(select(names,now))==6 and select(names,now)[-1][0]==now
+    b=io.BytesIO();Image.new("RGB",(1200,1200),(15,35,80)).save(b,"JPEG")
+    encoded=encode(b.getvalue())
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as im:assert im.width==im.height and im.width>=720
+    assert len(encoded)<=((MAX_JPEG+2)//3)*4
+    print("PASS: scan timing, source image validation, bounded color frames",flush=True)
+if __name__=="__main__":
+    import sys
+    if sys.argv[1:]==["test"]:test()
+    elif sys.argv[1:]==["collect"]:collect()
+    else:raise SystemExit("test or collect required")

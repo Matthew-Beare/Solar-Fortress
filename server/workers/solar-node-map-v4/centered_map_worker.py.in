@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Render one geographic extent from timestamped GeoColor rasters, never raw sector JPEGs."""
+import argparse,datetime as dt,io,json,os,re,time,xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlencode
+from PIL import Image,ImageDraw,ImageFont
+import geocolor_fresh as legacy
+import map_assets as a
+
+WMS="https://realearth.ssec.wisc.edu/cgi-bin/mapserv"
+PRODUCT="G19-ABI-CONUS-geo-color"
+W,H=960,720
+# Exact WMS 1.3.0 EPSG:4326 has latitude,longitude axis order.
+PARAMS={"map":PRODUCT+".map","service":"WMS","version":"1.3.0"}
+# Only names with an explicit observation date/time are accepted. Never
+# request the moving 'latest' layer and assign a guessed timestamp to it.
+STAMP=re.compile(r"(?<!\d)(\d{8})[_T-]?(\d{6})(?!\d)")
+ISO=re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})[T _](\d{2}:\d{2}:\d{2})(?:Z)?(?!\d)")
+def parse_stamp(s):
+    m=STAMP.search(s)
+    if m:
+        try:return int(dt.datetime.strptime(m[1]+m[2],"%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp())
+        except ValueError:return None
+    m=ISO.search(s)
+    if m:
+        try:return int(dt.datetime.fromisoformat(m[1]+"T"+m[2]).replace(tzinfo=dt.timezone.utc).timestamp())
+        except ValueError:return None
+    return None
+def wms(params,limit):
+    return legacy.request(WMS+"?"+urlencode({**PARAMS,**params}),limit,timeout=14)
+def localname(tag):return tag.rsplit("}",1)[-1]
+def parse_capabilities(raw,now):
+    if b"<!ENTITY" in raw.upper():raise ValueError("Unexpected XML entities")
+    root=ET.fromstring(raw)
+    if localname(root.tag)!="WMS_Capabilities" or root.get("version")!="1.3.0":raise ValueError("Unexpected WMS version")
+    # Require advertised geographic CRS and explicit timestamped layer names.
+    if not any(localname(x.tag)=="CRS" and x.text and "EPSG:4326" in x.text.split() for x in root.iter()):raise ValueError("WMS does not advertise geographic CRS")
+    out={}
+    for layer in root.iter():
+        if localname(layer.tag)!="Layer":continue
+        name=next((x.text for x in layer if localname(x.tag)=="Name"),None)
+        if not isinstance(name,str) or len(name)>160 or not re.fullmatch(r"[A-Za-z0-9_.:T+ -]+",name):continue
+        t=parse_stamp(name)
+        if t is not None and 0<=now-t<=a.MAX_AGE:out[t]=name
+    return sorted(out.items(),reverse=True)
+def catalog(source,now):
+    if source=="ssec":return parse_capabilities(wms({"request":"GetCapabilities"},4*1024*1024),now)
+    return [(t,k) for t,k in legacy.catalog(source,now) if 0<=now-t<=a.MAX_AGE]
+def draw_overlay(im,lines,source):
+    if im.size!=(W,H):im=im.resize((W,H),Image.Resampling.LANCZOS)
+    im=im.convert("RGB");draw=ImageDraw.Draw(im)
+    for pts in lines:
+        draw.line(pts,fill=(14,20,30),width=3);draw.line(pts,fill=(222,231,241),width=1)
+    x,y=W//2,H//2
+    # High-contrast precise center marker and readable text.
+    draw.ellipse((x-8,y-8,x+8,y+8),outline=(11,16,23),width=5)
+    draw.ellipse((x-8,y-8,x+8,y+8),outline=(255,209,102),width=3)
+    draw.text((x+14,y-11),"@@SITE_NAME@@",font=ImageFont.load_default(size=18),fill=(255,222,138),stroke_width=3,stroke_fill=(14,22,31))
+    return im
+def render(source,key,lines,epoch):
+    if source=="ssec":
+        west,south,east,north=a.BBOX
+        # Respect anonymous provider composite size limits. The 512x384 source
+        # samples ~1.4 km across this bbox; overlays are drawn at display resolution.
+        raw=wms({"request":"GetMap","layers":key,"styles":"","crs":"EPSG:4326",
+                 "bbox":",".join(map(str,(south,west,north,east))),"width":512,"height":384,
+                 "format":"image/jpeg","transparent":"false"},2*1024*1024)
+        with Image.open(io.BytesIO(raw)) as src:
+            if src.format!="JPEG" or src.size!=(512,384):raise ValueError("Unexpected WMS image")
+            im=src.convert("RGB")
+        if max(b-a for a,b in im.getextrema())<20:raise ValueError("Blank WMS image")
+        im=draw_overlay(im,lines,source)
+    else:
+        im=legacy.render(key,lines,source)
+    draw=ImageDraw.Draw(im)
+    credit="Source: SSEC RealEarth, UW-Madison" if source=="ssec" else "NOAA / CIRA GeoColor"
+    label=dt.datetime.fromtimestamp(epoch,dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    font=ImageFont.load_default(size=13)
+    # Do not obscure any provider watermark at the bottom of the image.
+    draw.rectangle((0,0,460,22),fill=(15,22,33))
+    draw.text((8,3),credit+" | "+label,font=font,fill=(224,233,243))
+    for quality in (90,85,78,70):
+        buf=io.BytesIO();im.save(buf,"JPEG",quality=quality,optimize=True)
+        raw=buf.getvalue()
+        if 1024<=len(raw)<=a.MAX_JPEG:return raw
+    raise ValueError("Frame exceeds budget")
+def frame_entry(root,raw,epoch):
+    frame={"epoch":epoch,"sha256":a.digest(raw),"bytes":len(raw)}
+    path=root/(frame["sha256"]+".jpg")
+    if not path.exists():a.atomic(path,raw)
+    a.read_frame(root,frame)
+    return frame
+def read_source(root,source):
+    try:
+        d=a.validate(json.loads(a.bounded(root/("source-"+source+".json"),a.MAX_MANIFEST)))
+        if d["source"]!=source:raise ValueError("Wrong source")
+        return {f["epoch"]:f for f in d["frames"] if a.read_frame(root,f)}
+    except (OSError,ValueError,KeyError,TypeError):return {}
+def manifest(source,frames):
+    return a.validate({"revision":a.REV,"product":"geocolor","view":"centered","center":a.CENTER,"bbox":a.BBOX,
+            "source":source,"width":W,"height":H,"published_at":int(time.time()),
+            "frames":sorted(frames.values(),key=lambda f:f["epoch"])[-a.FRAME_COUNT:]})
+def publish(root,source,frames,live=True):
+    d=manifest(source,frames);a.atomic(root/("source-"+source+".json"),a.canonical(d))
+    if live:
+        a.atomic(root/"manifest.json",a.canonical(d))
+        print("PUBLISHED",source,len(d["frames"]),"latest_age_seconds",round(time.time()-d["frames"][-1]["epoch"]),flush=True)
+    return d
+def collect(root,prewarm=False):
+    if root.is_symlink() or not root.is_dir():raise RuntimeError("Missing trusted map directory")
+    now=time.time();catalogs={}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tasks={s:pool.submit(catalog,s,now) for s in a.SOURCES}
+        for source,future in tasks.items():
+            try:catalogs[source]=future.result()
+            except Exception as exc:catalogs[source]=[];print("CATALOG_ERROR",source,type(exc).__name__,str(exc)[:180],flush=True)
+    print("CATALOG",json.dumps({s:{"frames":len(r),"latest":r[0][0] if r else None,"age_seconds":round(now-r[0][0]) if r else None} for s,r in catalogs.items()}),flush=True)
+    # Same extent and marker for every source, never a regional/mask fallback.
+    # Rank by actual observation timestamp; retain a complete existing loop
+    # until a replacement source has enough verified history.
+    try:prior=a.read_manifest(root)
+    except (OSError,ValueError,KeyError,TypeError):prior=None
+    ranked=sorted((s for s,r in catalogs.items() if r),key=lambda s:catalogs[s][0][0],reverse=True)
+    lines=legacy.boundaries()
+    selected=None
+    for source in ranked:
+        rows=catalogs[source]
+        if prewarm and now-rows[0][0]>900:continue
+        if now-rows[0][0]>2700:continue
+        if prior and rows[0][0]<prior["frames"][-1]["epoch"]:continue
+        frames={t:f for t,f in read_source(root,source).items() if 0<=now-t<=a.MAX_AGE}
+        # 12 most recent distinct scans; retain exact timestamps.
+        target=rows[:a.FRAME_COUNT]
+        if len(target)<a.FRAME_COUNT and prewarm:continue
+        newest,key=target[0]
+        if newest not in frames:
+            try:frames[newest]=frame_entry(root,render(source,key,lines,newest),newest)
+            except (OSError,ValueError,RuntimeError) as exc:
+                print("NEWEST_ERROR",source,type(exc).__name__,str(exc)[:180],flush=True);continue
+        live=not prior or prior["source"]==source
+        if live and not prewarm:publish(root,source,frames)
+        # Fill initial loop in parallel, not only two frames per poll.
+        missing=[(t,k) for t,k in target[1:] if t not in frames]
+        if not prewarm:missing=missing[:4]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs=[(t,pool.submit(render,source,k,lines,t)) for t,k in missing]
+            for t,f in jobs:
+                try:frames[t]=frame_entry(root,f.result(),t)
+                except Exception as exc:print("FRAME_ERROR",source,t,type(exc).__name__,str(exc)[:120],flush=True)
+        d=publish(root,source,frames,False)
+        if len(d["frames"])==a.FRAME_COUNT or (live and not prewarm):
+            selected=publish(root,source,frames);break
+    if selected is None:
+        print("NO_COMPLETE_CENTERED_LOOP: retained last verified map",flush=True)
+        return 75
+    keep={f["sha256"] for f in selected["frames"]}
+    for source in a.SOURCES:
+        keep.update(f["sha256"] for f in read_source(root,source).values())
+    a.prune(root,keep)
+    age=time.time()-selected["frames"][-1]["epoch"]
+    if prewarm and (len(selected["frames"])!=a.FRAME_COUNT or age>900):
+        print("BLOCKED: 12 centered frames and <=15 minute newest observation required",flush=True);return 75
+    return 0
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("action",choices=("prewarm","collect"));p.add_argument("--root",type=Path,default=a.ROOT);args=p.parse_args()
+    raise SystemExit(collect(args.root,args.action=="prewarm"))

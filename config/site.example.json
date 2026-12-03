@@ -1,0 +1,37 @@
+{
+  "edge_ipv4": "10.42.7.10",
+  "server_ipv4": "10.42.7.20",
+  "trusted_lan": "10.42.7.0/24",
+  "site_slug": "example-site",
+  "site_name": "Example Site",
+  "zip_code": "00000",
+  "region_name": "Example Region",
+  "region_abbr": "XX",
+  "map_longitude": -95,
+  "map_latitude": 38,
+  "solar_latitude": 38,
+  "legacy_latitude": 38,
+  "legacy_longitude": -95,
+  "service_namespace": "solar-node",
+  "capacity_ah": 100,
+  "monthly_peak_sun_hours": [
+    2,
+    2,
+    3,
+    4,
+    5,
+    5,
+    5,
+    5,
+    4,
+    3,
+    2,
+    2
+  ],
+  "mppt_instances": [
+    101,
+    102,
+    103,
+    104
+  ]
+}

@@ -1,0 +1,299 @@
+"""Bounded elapsed-time accounting for the existing VM102 analytics API."""
+import csv
+import gzip
+import os
+import tempfile
+from pathlib import Path
+import datetime as dt
+import io
+import json
+import math
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+WINDOW=86400
+GAP=10
+TTL=60
+MAX_ROWS=WINDOW+GAP+3
+MAX_BYTES=8*1024*1024
+MODES=("BATTERY FIRST","PASS THROUGH","GRID CHARGING","UNKNOWN")
+LOCK=threading.Lock()
+CACHE=None
+def mode(value):
+    if value=="INVERTING":return "BATTERY FIRST"
+    return value if value in MODES else "UNKNOWN"
+
+def summarize(points,end):
+    start=end-WINDOW
+    seconds={m:0.0 for m in MODES}
+    previous=None
+    for t,m in points:
+        if not math.isfinite(t) or t>end or (previous and t<=previous[0]):
+            raise ValueError("Unexpected mode timestamp order")
+        m=mode(m)
+        if previous:
+            p,old=previous
+            if t-p<=GAP and old==m and m!="UNKNOWN":
+                seconds[m]+=max(0,min(t,end)-max(p,start))
+        previous=(t,m)
+    seconds["UNKNOWN"]=max(0,WINDOW-sum(seconds.values()))
+    result={"mode":None,"observed_since":None,"previous_observation":None,
+            "boundary":"no-data","latest":None,"resolution_seconds":1,
+            "max_gap_seconds":GAP,"start":start,"end":end,
+            "generated_at":end,"durations_seconds":seconds}
+    if not points:return result
+    latest,m=points[-1];m=mode(m)
+    result["latest"]=latest
+    if latest<start or end-latest>GAP or m=="UNKNOWN":
+        result["boundary"]="stale-or-unknown"
+        return result
+    since=latest;boundary="window-start";prior=None
+    for t,v in reversed(points[:-1]):
+        if since-t>GAP:
+            boundary="data-gap";break
+        if mode(v)!=m:
+            boundary="data-gap" if mode(v)=="UNKNOWN" else "different-mode"
+            prior=t if boundary=="different-mode" else None
+            break
+        since=t
+        if since<=start:
+            boundary="window-start";break
+    result.update(mode=m,observed_since=max(start,since),
+                  previous_observation=prior,boundary=boundary)
+    return result
+
+def read_points(config,opener,start,end):
+    query=('from(bucket: '+json.dumps(config["bucket"])+')'
+      +' |> range(start: time(v: '+str(start*10**9)+'), stop: time(v: '+str((end+1)*10**9)+'))'
+      +' |> filter(fn:(r)=>r._measurement=="solar_state" and r.source=="venus" and r._field=="mode")'
+      +' |> keep(columns:["_time","_value"]) |> group() |> sort(columns:["_time"])'
+      +' |> limit(n:'+str(MAX_ROWS)+')')
+    url="http://127.0.0.1:8086/api/v2/query?"+urllib.parse.urlencode({"org":config["organization"]})
+    req=urllib.request.Request(url,data=json.dumps({"query":query,"type":"flux"}).encode(),
+         headers={"Authorization":"Token "+config["token"],"Content-Type":"application/json","Accept":"application/csv"})
+    with opener.open(req,timeout=25) as response:raw=response.read(MAX_BYTES+1)
+    if len(raw)>MAX_BYTES:raise ValueError("Mode reply exceeds limit")
+    header=None;out=[]
+    for row in csv.reader(io.StringIO(raw.decode())):
+        if not row or row[0].startswith("#"):continue
+        if "_time" in row and "_value" in row:
+            header=row;continue
+        if header is None or len(row)!=len(header):raise ValueError("Unexpected mode CSV")
+        r=dict(zip(header,row))
+        t=dt.datetime.fromisoformat(r["_time"].replace("Z","+00:00")).timestamp()
+        if not math.isfinite(t) or not start<=t<=end or (out and t<=out[-1][0]):
+            raise ValueError("Unexpected mode time series")
+        out.append((t,mode(r["_value"])))
+        if len(out)>=MAX_ROWS:raise ValueError("Mode sample count exceeds bound")
+    return out
+
+
+# Weekly aggregation shares the same integration boundary as 24h. Query
+# at most 12 hours per batch, retain only closed-hour totals, and compute
+# the rolling partial edges separately. Never hold a request open for the
+# initial seven-day scan.
+WEEK=7*WINDOW
+WEEK_TTL=300
+WEEK_LOCK=threading.Lock()
+WEEK_RESULT=None
+WEEK_HOURS={}
+WEEK_FULL=0
+WEEK_RUNNING=False
+WEEK_NEXT=0
+
+def interval_totals(points,start,end):
+    totals={m:0.0 for m in MODES}
+    previous=None
+    for t,m in points:
+        m=mode(m)
+        if previous:
+            p,old=previous
+            if 0<t-p<=GAP and m==old and m!="UNKNOWN":
+                totals[m]+=max(0,min(t,end)-max(p,start))
+        previous=(t,m)
+    totals["UNKNOWN"]=max(0,end-start-sum(totals.values()))
+    return totals
+
+def weekly_compute(config,opener,end,hours,full):
+    start=end-WEEK
+    first=((start+3599)//3600)*3600
+    last=(end//3600)*3600
+    if not 0<=end-full<21600:
+        hours={};full=end
+    else:
+        # Recheck recently closed hours for late arrivals.
+        hours={k:v for k,v in hours.items() if first<=k<last-7200}
+    missing=[h for h in range(first,last,3600) if h not in hours]
+    while missing:
+        a=missing.pop(0);b=a+3600
+        while missing and missing[0]==b and b-a<43200:
+            missing.pop(0);b+=3600
+        points=read_points(config,opener,a-GAP,b+GAP)
+        import bisect
+        stamps=[p[0] for p in points]
+        for h in range(a,b,3600):
+            subset=points[bisect.bisect_left(stamps,h-GAP):bisect.bisect_right(stamps,h+3600+GAP)]
+            hours[h]=interval_totals(subset,h,h+3600)
+    totals={m:0.0 for m in MODES}
+    def add(v):
+        for m in MODES:totals[m]+=v[m]
+    for h in range(first,last,3600):add(hours[h])
+    if first>start:
+        add(interval_totals(read_points(config,opener,start-GAP,first+GAP),start,first))
+    if end>last:
+        add(interval_totals(read_points(config,opener,last-GAP,end),last,end))
+    if abs(sum(totals.values())-WEEK)>0.01:raise ValueError("Weekly interval accounting mismatch")
+    return {"start":start,"end":end,"generated_at":end,"durations_seconds":totals},hours,full
+
+# Dedicated VM worker owns database access. The API only reads small public files.
+STATE=Path("/var/lib/@@SERVICE_NAMESPACE@@-mode")
+PUBLIC=STATE/"public"
+CREDENTIAL=Path("/etc/@@SERVICE_NAMESPACE@@/economics.json")
+REV="mode-materialized-v1"
+MAX_STATE=8*1024*1024
+
+def atomic(path,obj,compressed=False):
+    raw=json.dumps(obj,separators=(",",":"),allow_nan=False).encode()
+    if len(raw)>MAX_STATE:raise ValueError("Mode checkpoint too large")
+    if compressed:raw=gzip.compress(raw,compresslevel=3)
+    fd,tmp=tempfile.mkstemp(prefix=".mode-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            os.fchmod(f.fileno(),0o644 if path.parent==PUBLIC else 0o600)
+            f.write(raw);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+        d=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(d)
+        finally:os.close(d)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def load(path,compressed=False,limit=MAX_STATE):
+    try:
+        with (gzip.open(path,"rb") if compressed else path.open("rb")) as f:
+            raw=f.read(limit+1)
+        if len(raw)>limit:raise ValueError("Oversize mode snapshot")
+        d=json.loads(raw)
+        if not isinstance(d,dict) or d.get("revision")!=REV:raise ValueError("Unexpected mode snapshot")
+        return d
+    except (OSError,ValueError,EOFError):return None
+
+def validate(d,span):
+    if not isinstance(d,dict):raise ValueError("Missing mode result")
+    v=d["durations_seconds"]
+    if set(v)!=set(MODES) or any(type(n) not in (float,int) or not math.isfinite(n) or not 0<=n<=span for n in v.values()) or abs(sum(v.values())-span)>0.01:
+        raise ValueError("Invalid mode duration totals")
+    if d["end"]-d["start"]!=span or d["generated_at"]!=d["end"]:raise ValueError("Invalid mode window")
+    return d
+
+def materialize_day(config,opener,end):
+    p=STATE/"day-checkpoint.json.gz"
+    previous=load(p,True)
+    start=end-WINDOW-GAP
+    if previous and 0<=end-previous["end"]<=300 and 0<=end-previous["full"]<3600:
+        cut=max(start,previous["end"]-GAP)
+        points=[(t,m) for t,m in previous["points"] if start<=t<cut]
+        points.extend(read_points(config,opener,cut,end))
+        full=previous["full"]
+    else:
+        points=read_points(config,opener,start,end)
+        full=end
+    if len(points)>=MAX_ROWS:raise ValueError("Mode history exceeds bound")
+    result=validate(summarize(points,end),WINDOW)
+    atomic(p,{"revision":REV,"end":end,"full":full,"points":points},True)
+    atomic(PUBLIC/"day.json",{"revision":REV,"result":result})
+    return result
+
+def materialize_week(config,opener,end):
+    p=STATE/"week-checkpoint.json"
+    previous=load(p)
+    hours={int(k):v for k,v in previous["hours"].items()} if previous else {}
+    full=previous["full"] if previous else 0
+    result,hours,full=weekly_compute(config,opener,end,hours,full)
+    validate(result,WEEK)
+    atomic(p,{"revision":REV,"hours":hours,"full":full})
+    atomic(PUBLIC/"week.json",{"revision":REV,"result":result})
+    return result
+
+def observed_mode(config,opener):
+    # Arguments retained for compatibility; no database calls or worker starts.
+    day=load(PUBLIC/"day.json",limit=65536)
+    week=load(PUBLIC/"week.json",limit=65536)
+    if not day:raise TimeoutError("Mode snapshot warming up")
+    result=dict(validate(day["result"],WINDOW))
+    now=time.time()
+    result["stale"]=not -5<=now-result["generated_at"]<=150
+    result["weekly"]=None
+    if week:
+        w=dict(validate(week["result"],WEEK))
+        w["stale"]=not -5<=now-w["generated_at"]<=900
+        result["weekly"]=w
+    return result
+
+def run_worker(kind):
+    # Existing read-only raw telemetry credential; never log or transmit token.
+    data=json.loads(CREDENTIAL.read_text())
+    token=data["raw_token"]
+    if not isinstance(token,str) or not token:raise ValueError("Missing read credential")
+    config={"bucket":"solar","organization":"solar-fortress","token":token}
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    end=int(time.time())
+    result=(materialize_day if kind=="day" else materialize_week)(config,opener,end)
+    print("PASS:",kind,"generated_at",result["generated_at"],"unknown_seconds",result["durations_seconds"]["UNKNOWN"],flush=True)
+
+def self_test():
+    end=100000;start=end-WINDOW
+    def eq(a,b):assert abs(a-b)<1e-6,(a,b)
+    p=[(start-2,"INVERTING"),(start+2,"BATTERY FIRST"),(start+5,"BATTERY FIRST"),
+       (start+6,"PASS THROUGH"),(start+9,"PASS THROUGH"),(end-5,"PASS THROUGH"),(end-1,"PASS THROUGH")]
+    d=summarize(p,end)
+    eq(d["durations_seconds"]["BATTERY FIRST"],5)
+    eq(d["durations_seconds"]["PASS THROUGH"],7)
+    eq(d["durations_seconds"]["UNKNOWN"],WINDOW-12)
+    assert d["boundary"]=="data-gap" and d["observed_since"]==end-5
+    assert d["mode"]=="PASS THROUGH"
+    d=summarize([(end-8,"PASS THROUGH"),(end-7,"GRID CHARGING"),(end-1,"GRID CHARGING")],end)
+    assert d["boundary"]=="different-mode" and d["observed_since"]==end-7
+    eq(d["durations_seconds"]["GRID CHARGING"],6)
+    assert summarize([(end-2,"UNKNOWN"),(end-1,"PASS THROUGH")],end)["boundary"]=="data-gap"
+    assert summarize([(end-11,"PASS THROUGH")],end)["mode"] is None
+    assert summarize([],end)["durations_seconds"]["UNKNOWN"]==WINDOW
+    d=summarize([(end-10,"PASS THROUGH"),(end,"PASS THROUGH")],end)
+    eq(d["durations_seconds"]["PASS THROUGH"],10)
+    d=summarize([(end-11,"PASS THROUGH"),(end,"PASS THROUGH")],end)
+    eq(d["durations_seconds"]["PASS THROUGH"],0)
+    try:summarize([(end-1,"PASS THROUGH"),(end-1,"GRID CHARGING")],end)
+    except ValueError:pass
+    else:raise AssertionError("Duplicate timestamp accepted")
+    eq(interval_totals([(0,"PASS THROUGH"),(10,"PASS THROUGH")],2,8)["PASS THROUGH"],6)
+    eq(interval_totals([(0,"PASS THROUGH"),(11,"PASS THROUGH")],2,8)["UNKNOWN"],6)
+    # Test exact rolling boundaries, no duplicate accounting at hour cuts,
+    # and all-unknown weeks without an Influx dependency.
+    global read_points
+    original=read_points
+    try:
+        read_points=lambda c,o,a,b:[]
+        w,h,f=weekly_compute({},None,700001,{},0)
+        eq(w["durations_seconds"]["UNKNOWN"],WEEK)
+        assert w["end"]-w["start"]==WEEK
+        assert len(h)<=168
+        read_points=lambda c,o,a,b:[(t,"PASS THROUGH") for t in range(a,b+1,5)]
+        w,h,f=weekly_compute({},None,700001,{},0)
+        eq(sum(w["durations_seconds"].values()),WEEK)
+        assert w["durations_seconds"]["PASS THROUGH"]>=WEEK-5
+        w2,h2,f2=weekly_compute({},None,700301,h,f)
+        eq(sum(w2["durations_seconds"].values()),WEEK)
+        assert w2["durations_seconds"]["PASS THROUGH"]>=WEEK-5
+    finally:read_points=original
+    print("PASS: 24h and rolling seven-day integration, boundaries, cache, gaps and stale mode")
+if __name__=="__main__":
+    import sys
+    if sys.argv[1:]==["test"]:self_test()
+    elif len(sys.argv)==2 and sys.argv[1] in ("day","week"):
+        try:run_worker(sys.argv[1])
+        except Exception as e:
+            print("FAIL: mode worker "+type(e).__name__,file=sys.stderr,flush=True)
+            sys.exit(1)
+    else:raise SystemExit("day, week, or test required")

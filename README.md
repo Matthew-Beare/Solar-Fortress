@@ -1,45 +1,53 @@
 # Solar Fortress
 
-**Solar-first power management for a Victron MultiPlus-II and LiFePO₄ battery system.**
+A distributed Python energy-management system for Victron MultiPlus-II, SmartShunt and MPPT equipment.
 
-Solar Fortress is a Python controller running on a Raspberry Pi with Victron Venus OS. It monitors battery and inverter state, decides when to run from stored energy or accept utility power, and provides a local dashboard showing what the system is doing.
+**Source preview — December 2026.** Derived from a running installation, with site information removed. This is not a commissioned or reproducible hardware release. Do not overwrite a working controller with this tree.
 
-**Stack:** Python · Raspberry Pi · Venus OS · D-Bus · Victron MK3-USB
+## Architecture
 
-<p align="center">
-  <img src="dashboard.png" alt="Solar Fortress dashboard displaying battery SOC, solar power, load, operating mode, and grid status" width="900">
-</p>
+| Component | Responsibilities | Runtime |
+| --- | --- | --- |
+| Edge | Sole electrical writer, local SOC and battery maintenance policy, Victron adapter, local operator controls, telemetry and fallback UI | Raspberry Pi / Venus OS |
+| Server | Telemetry ingestion and history, forecast evidence, tariff accounting, NOAA GeoColor, storm planning, advanced Mission Control | Linux server with InfluxDB, Grafana and Prometheus |
+| Protocol | Shared authenticated storm-plan contract and bounded map-frame format | Packaged independently into both components |
 
-<p align="center"><sub>Live monitoring dashboard from the connected Victron installation.</sub></p>
+The edge is autonomous and does not require public Internet access. Server failure or expiry of remote plans must return control to local policy. Hardware commissioning and physical electrical safety limits remain mandatory. The advanced UI currently has a compatibility path through the edge; a fully server-hosted frontend is a target, not a claim of deployed migration. MQTT is experimental, not the production ingestion path.
 
-## Control policy
+## Source layout
 
-The system prioritizes battery and solar power. Grid pass-through is the fallback; grid charging is reserved for a deeper battery discharge.
+- `edge/`: controller, Venus integration, existing local dashboard and startup scripts.
+- `server/studio/`: read-only analytics server and its compatibility UI.
+- `server/mission-control/`: current advanced dashboard source and archive page.
+- `server/workers/`: collection, NOAA imagery, forecast, economics and storm workers.
+- `protocol/`: canonical shared modules.
+- `tools/`: offline source renderer.
 
-| Condition | Requested operation |
-| --- | --- |
-| Battery-first, SOC ≤ 30% for 60 seconds | Accept grid pass-through without intentional grid charging |
-| Pass-through, SOC ≤ 20% for 60 seconds | Enable grid charging |
-| Grid charging, SOC ≥ 30% for 60 seconds | Stop grid charging; remain in pass-through |
-| Pass-through, SOC ≥ 35% | Return to battery-first operation |
+Files ending in `.in` contain typed installation placeholders instead of real addresses, coordinates, equipment IDs and labels. This preserves the recovered implementation without publishing the installation profile. The renderer packages the shared protocol and map modules into both components and the common accounting code into its scheduled worker. Never edit generated copies as independent source.
 
-The separate 30% and 35% thresholds provide hysteresis, preventing mode changes from repeatedly toggling near a single cutoff. Thresholds and qualification times are configurable in [`config/controller.json`](config/controller.json). Actual pass-through requires available AC input.
+## Offline source preview
 
-## How it's built
+Use Python 3.10+ in an isolated development directory:
 
-- **Decision engine:** [`src/controller.py`](src/controller.py) evaluates battery SOC, current operating mode, and qualification timers independently of the hardware interface.
-- **Victron integration:** [`src/victron_hardware.py`](src/victron_hardware.py) reads Venus OS D-Bus services and performs verified control writes for supported inverter settings.
-- **Runtime:** [`src/solar_fortress.py`](src/solar_fortress.py) executes the control loop, waits for stable startup readings, and reconnects after hardware errors. The command-line entry point defaults to dry-run; `--apply` enables control writes.
-- **Monitoring:** [`src/web_dashboard.py`](src/web_dashboard.py) serves the local browser dashboard; `bin/` and `deploy/` contain startup and watchdog scripts.
+```sh
+python tools/render_source.py --profile config/site.example.json --output build/example
+cd build/example/edge/src
+python -m unittest test_site_network
+python test_storm_control.py
+```
 
-## Validation and limitations
+The example has synthetic addresses, an intentionally non-operational ZIP, and example equipment parameters. It is for offline checks only. The renderer syntax-checks source but does not contact equipment, install packages, start services or commission storm actuation.
 
-The control logic is covered by policy and boundary tests, including a simulation sweeping SOC from 0% to 100% in 0.1% increments across the operating modes. GitHub Actions workflows are configured to run these checks without physical Victron hardware.
+For a real installation, supply a private profile and inject the generated edge network environment into the edge services. Use separate private deployment configuration, credentials, service definitions, and pinned dependency and container versions. The operator origin, trusted subnet and server peer must be explicitly configured; missing or invalid configuration denies network-dependent operations.
 
-**Status: experimental.** The dashboard is connected to real equipment, and the repository contains hardware-control code. However, simulated state transitions do not establish safe unattended operation. Hardware-level validation is still needed for communication failures, invalid or stale measurements, AC power changes, and restart or recovery during mode transitions.
+## Limitations
 
-This code was developed for one installation, not as a general-purpose drop-in controller. Independent battery management and electrical protections must remain in place. **Software control is not a substitute for hardware safeguards.**
+- Source reconciliation is complete only for the selected application snapshot. Service definitions, package locks, executable startup integration, actual loaded code and hardware transition validation still require separate verification.
+- The existing implementation is designed for US ZIP-based storm forecasting, Eastern time, four MPPT identifiers and a BrightRidge tariff adapter; generic support beyond these constraints is not asserted.
+- The modified MK3 vendor library is withheld pending redistribution-license review. Obtain an approved matching dependency before hardware testing. Third-party pySerial asyncio code retains its original BSD notice.
+- There is no new application license grant in this preview. Existing rights and third-party notices apply.
+- No claim is made that sanitized source has already been deployed. Do not use sample settings to control electrical hardware.
 
-**Network security:** The dashboard currently listens on `0.0.0.0:8080` without authentication. Keep it on a restricted, trusted network; do not expose it directly to the internet.
+## Release strategy
 
-**Development note:** I defined the operating policy and hardware approach, developed the Python implementation with AI assistance, and tested the control decisions using simulated inputs. Third-party code in `vendor/` is accompanied by its license files.
+Edge and Server are independent artifacts from a single source repository. A private site deployment repository owns release pins, profiles, secrets references, service configuration and rollback. Public source never contains deployment credentials, live telemetry or private installation profiles.

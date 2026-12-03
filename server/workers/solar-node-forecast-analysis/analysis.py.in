@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Stage 2: derive hourly observed energy and pair with pre-target weather forecasts."""
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+FORECAST_LIB=Path("/usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast")
+sys.path.insert(0,str(FORECAST_LIB))
+# Source-only self-test can use a copy of stage 1 beside this file.
+import forecast as f
+
+UNIT="@@SERVICE_NAMESPACE@@-forecast-analysis"
+LIB=Path("/usr/local/libexec")/UNIT
+CREDENTIAL=f.ROOT/"solar-forecast-analysis-credential.json"
+ASSETS={"system":("solar","solar_power"),**{str(i):("solar_mppt","power") for i in (@@MPPT_1@@,@@MPPT_2@@,@@MPPT_3@@,@@MPPT_4@@)}}
+HORIZONS=(1,6,12,24,48)
+MIN_SAMPLES=40
+MAX_GAP_SECONDS=10
+MIN_SOC_SAMPLES=2400
+QUALITY_REVISION="cadence-v2"
+SOC_RISK=95.0
+ACTUAL="solar_observed_hour"
+PAIR="solar_forecast_hour_pair"
+SOURCE_BLOB="9587fb70c6353f7359910e6454b1ccc267b8aa2e"
+
+def ns(t):return int(t)*1_000_000_000
+def utc(t):return dt.datetime.fromtimestamp(t,dt.timezone.utc).isoformat().replace("+00:00","Z")
+def query(token,flux):
+    raw=f.request(f.INFLUX+f.path_query("/api/v2/query",org=f.ORG),token,
+                  json.dumps({"query":flux,"type":"flux"}).encode(),accept="application/csv")
+    header=None
+    result=[]
+    for row in csv.reader(io.StringIO(raw.decode("utf-8"))):
+        if not row or row[0].startswith("#"):continue
+        if "_time" in row or "_value" in row or "_measurement" in row and "result" in row:
+            # Annotated CSV header starts with an empty column and result/table.
+            if row[0]=="" and "result" in row and "table" in row:
+                header=row
+                continue
+        if header and len(row)==len(header):result.append(dict(zip(header,row)))
+    return result
+
+def read_range(bucket,a,b):
+    return 'from(bucket:'+json.dumps(bucket)+') |> range(start:time(v:'+str(a)+'),stop:time(v:'+str(b)+'))'
+
+def epoch(value):
+    return int(dt.datetime.fromisoformat(value.replace("Z","+00:00")).timestamp())
+
+def asset(row):
+    if row.get("_measurement")=="solar" and row.get("_field")=="solar_power":
+        return "system"
+    if row.get("_measurement")=="solar_mppt" and row.get("_field")=="power":
+        return row.get("instance")
+    return None
+
+def power_flux(start,fn):
+    if fn not in ("mean","count"):raise ValueError("bad aggregation")
+    return (read_range("solar",ns(start),ns(start+3600))
+      +' |> filter(fn:(r)=>r.source=="venus" and ((r._measurement=="solar" and r._field=="solar_power") or (r._measurement=="solar_mppt" and r._field=="power" and (r.instance=="@@MPPT_1@@" or r.instance=="@@MPPT_2@@" or r.instance=="@@MPPT_3@@" or r.instance=="@@MPPT_4@@"))))'
+      +' |> aggregateWindow(every:1m,fn:'+fn+',createEmpty:false,timeSrc:"_start")')
+
+def minute_map(rows,start,counts=False):
+    out={}
+    for row in rows:
+        a=asset(row)
+        if a not in ASSETS:raise ValueError("Unexpected asset in telemetry")
+        minute=epoch(row["_time"])
+        if minute%60 or not start<=minute<start+3600:raise ValueError("Unexpected minute window")
+        v=float(row["_value"])
+        if not math.isfinite(v) or v<0:raise ValueError("Invalid power/count")
+        if counts and (not v.is_integer() or v>120):raise ValueError("Unexpected sample count")
+        if not counts and v>1_000_000:raise ValueError("Implausible power")
+        key=(a,minute)
+        if key in out:raise ValueError("Ambiguous telemetry series")
+        out[key]=v
+    return out
+
+def soc_summary(rows):
+    if not rows:return None
+    if len(rows)!=1:raise ValueError("Ambiguous SOC series")
+    v=float(rows[0]["_value"])
+    if not math.isfinite(v) or not 0<=v<=100:raise ValueError("Invalid SOC")
+    return v
+
+def observed(start,means,counts,soc,soc_count,gaps):
+    out={}
+    for a in ASSETS:
+        valid=[]
+        samples=0
+        present=0
+        for minute in range(start,start+3600,60):
+            key=(a,minute)
+            n=counts.get(key,0)
+            samples+=int(n)
+            if key in means and n>0:present+=1
+            if key in means and MIN_SAMPLES<=n<=60:valid.append(means[key])
+        gap=gaps.get(a)
+        complete=len(valid)==60 and gap is not None and gap<=MAX_GAP_SECONDS
+        # No extrapolation across missing minutes. A complete hour is still
+        # a minute-average estimate, not a revenue-grade energy meter.
+        row={"target_end_epoch":start+3600,"valid_minutes":len(valid),"present_minutes":present,
+             "sample_count":samples,"coverage_fraction":len(valid)/60,
+             "quality":"covered" if complete else "partial" if present else "missing",
+             "quality_revision":QUALITY_REVISION,"max_gap_seconds":float(gap) if gap is not None else -1.0,
+             "curtailment_risk":"soc_unknown" if soc is None or soc_count<MIN_SOC_SAMPLES else "high_soc_possible" if soc>=SOC_RISK else "not_assessed",
+             "soc_sample_count":soc_count,"training_eligible":False}
+        if soc is not None:row["max_soc_percent"]=soc
+        # Always-present numeric values are avoided where no energy was observed.
+        # Derived field names explicitly distinguish covered-minute sum from full-hour estimate.
+        if valid:row["covered_minutes_kwh"]=math.fsum(valid)/60000
+        if complete:row["observed_hour_kwh"]=row["covered_minutes_kwh"]
+        out[a]=row
+    return out
+
+def timestamp_gap(rows,start):
+    times=[dt.datetime.fromisoformat(row["_time"].replace("Z","+00:00")).timestamp() for row in rows]
+    if not times:return None
+    if len(times)>3600 or any(not start<=t<start+3600 for t in times) or any(b<=a for a,b in zip(times,times[1:])):
+        raise ValueError("Unexpected timestamp series")
+    return max(b-a for a,b in zip([start]+times,times+[start+3600]))
+
+def asset_gaps(token,start):
+    out={}
+    for a,(measurement,field) in ASSETS.items():
+        flux=(read_range("solar",ns(start),ns(start+3600))
+              +' |> filter(fn:(r)=>r.source=="venus" and r._measurement=='+json.dumps(measurement)+' and r._field=='+json.dumps(field)
+              +(' and r.instance=='+json.dumps(a) if a!="system" else '')+')'
+              +' |> keep(columns:["_time","_value"]) |> group() |> sort(columns:["_time"]) |> limit(n:3601)')
+        out[a]=timestamp_gap(query(token,flux),start)
+    return out
+
+def capture_rows(token,start):
+    means=minute_map(query(token,power_flux(start,"mean")),start)
+    counts=minute_map(query(token,power_flux(start,"count")),start,True)
+    base=(read_range("solar",ns(start),ns(start+3600))
+          +' |> filter(fn:(r)=>r.source=="venus" and r._measurement=="solar" and r._field=="soc") |> group()')
+    soc=soc_summary(query(token,base+' |> max()'))
+    n=query(token,base+' |> count()')
+    if len(n)>1:raise ValueError("Ambiguous SOC count")
+    n=int(n[0]["_value"]) if n else 0
+    return observed(start,means,counts,soc,n,asset_gaps(token,start))
+
+def weather_flux(start,h):
+    # Lead is relative to interval END. A 1h lead therefore means
+    # issue at/before interval start. Never use a forecast issued after start.
+    cutoff=min(start,start+3600-h*3600)
+    lo=ns(cutoff-25*60)
+    hi=ns(cutoff)+1
+    return (read_range(f.BUCKET,lo,hi)
+      +' |> filter(fn:(r)=>r._measurement=="'+f.MEASUREMENT+'" and r.site=="'+f.SITE+'" and r.provider=="open-meteo")'
+      +' |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value")'
+      +' |> filter(fn:(r)=>r.target_start_epoch=='+str(start)+' and r.target_end_epoch=='+str(start+3600)+')')
+
+def select_weather(rows,start,h,loc):
+    cutoff=ns(min(start,start+3600-h*3600))
+    eligible=[]
+    for row in rows:
+        stamp=int(row["retrieved_epoch_ns"])
+        if not cutoff-ns(25*60)<=stamp<=cutoff:continue
+        if row.get("zip_code")!=loc["zip_code"]:continue
+        if abs(float(row["latitude"])-loc["latitude"])>1e-6 or abs(float(row["longitude"])-loc["longitude"])>1e-6:continue
+        if int(row["target_start_epoch"])!=start or int(row["target_end_epoch"])!=start+3600:continue
+        values={"forecast_retrieved_epoch_ns":stamp,"target_end_epoch":start+3600,
+                "actual_lead_end_seconds":(ns(start+3600)-stamp)/1e9,
+                "forecast_zip":loc["zip_code"],"weather_missing_fields":int(row["missing_fields"])}
+        for _,(field,_,low,high) in f.FIELDS.items():
+            raw=row.get(field)
+            if raw in ("",None):continue
+            value=float(raw)
+            if not f.valid_num(value,low,high):raise ValueError("Invalid aligned weather field")
+            values[field]=value
+        eligible.append((stamp,values))
+    if not eligible:return None
+    eligible.sort(key=lambda x:x[0],reverse=True)
+    if len(eligible)>1 and eligible[0][0]==eligible[1][0] and eligible[0][1]!=eligible[1][1]:
+        raise ValueError("Conflicting forecast revision")
+    return eligible[0][1]
+
+def analysis_field(v):
+    # Stage 1 intentionally accepts only numeric and string weather fields.
+    # Influx line protocol requires unquoted true/false for Boolean fields.
+    return str(v).lower() if type(v) is bool else f.field_value(v)
+
+def point(measurement,tags,fields,start):
+    encoded=",".join(k+"="+analysis_field(v) for k,v in fields.items())
+    return measurement+",site="+f.SITE+tags+" "+encoded+" "+str(ns(start))
+
+def make_points(start,actual,forecasts):
+    result=[]
+    for a,row in actual.items():
+        result.append(point(ACTUAL,",asset="+a,row,start))
+        for h,weather in forecasts.items():
+            if weather is None:continue
+            # Keep weather and quality on paired rows. Energy values live in
+            # observed_hour, so incomplete data can never silently become zero
+            # or leave obsolete full-hour kWh fields on a rewritten pair.
+            fields={**weather,"actual_quality":row["quality"],
+                    "coverage_fraction":row["coverage_fraction"],
+                    "curtailment_risk":row["curtailment_risk"],"quality_revision":QUALITY_REVISION,"training_eligible":False}
+            result.append(point(PAIR,",asset="+a+",lead_hours="+str(h),fields,start))
+    return result
+
+def verified_count(token,start):
+    flux=(read_range(f.BUCKET,ns(start),ns(start)+1)
+          +' |> filter(fn:(r)=>(r._measurement=="'+ACTUAL+'" and r._field=="quality") or (r._measurement=="'+PAIR+'" and r._field=="actual_quality"))'
+          +' |> group(columns:["_measurement"]) |> count()')
+    out={}
+    for row in query(token,flux):
+        k=row["_measurement"]
+        if k in out:raise ValueError("Ambiguous derived measurement")
+        out[k]=int(row["_value"])
+    return out
+
+def run_hour(cred,start):
+    token=cred["token"]
+    actual=capture_rows(token,start)
+    forecasts={h:select_weather(query(token,weather_flux(start,h)),start,h,cred["location"]) for h in HORIZONS}
+    points=make_points(start,actual,forecasts)
+    f.request(f.INFLUX+f.path_query("/api/v2/write",org=f.ORG,bucket=f.BUCKET,precision="ns"),
+              token,("\n".join(points)+"\n").encode(),ctype="text/plain")
+    matched=sum(v is not None for v in forecasts.values())
+    counts=verified_count(token,start)
+    if counts.get(ACTUAL)!=len(ASSETS) or counts.get(PAIR,0)!=len(ASSETS)*matched:
+        raise RuntimeError("Derived readback count mismatch")
+    print("PASS: "+utc(start)+" observed_assets="+str(len(ASSETS))+
+          " covered_assets="+str(sum(r["quality"]=="covered" for r in actual.values()))+
+          " aligned_leads="+str(matched)+" paired_rows="+str(counts.get(PAIR,0)),flush=True)
+
+def collect(hours):
+    if socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    cred=f.read_json(Path(os.environ["CREDENTIALS_DIRECTORY"])/"analysis.json")
+    # Process closed hours with a 15-minute settling delay. Repeat recent
+    # hours for late samples; do not process arbitrary historic raw ranges.
+    end=(int(time.time())-900)//3600*3600
+    for start in range(end-hours*3600,end,3600):run_hour(cred,start)
+
+SERVICE="""[Unit]
+Description=Solar Fortress hourly observed energy and forecast alignment
+After=@@SERVICE_NAMESPACE@@-stack.service
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=analysis.json:/etc/@@SERVICE_NAMESPACE@@/solar-forecast-analysis-credential.json
+ExecStart=/usr/bin/python3 /usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast-analysis/analysis.py
+TimeoutStartSec=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=128M
+UMask=0077
+"""
+TIMER="""[Unit]
+Description=Derive closed hourly solar observations and forecast pairs
+[Timer]
+OnCalendar=*-*-* *:25:00
+Persistent=true
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+"""
+
+def install():
+    if os.geteuid()!=0 or socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    source=(FORECAST_LIB/"forecast.py").read_bytes()
+    blob=hashlib.sha1(("blob %d\0"%len(source)).encode()+source).hexdigest()
+    if blob!=SOURCE_BLOB:raise RuntimeError("Installed stage 1 source identity differs")
+    self_test()
+    loc=f.read_json(f.CREDENTIAL)["location"]
+    if loc!=f.location():raise RuntimeError("Configured location differs from stage 1")
+    admin=f.read_json(f.VAULT)["influx_admin_token"]
+    orgs=f.api(f.path_query("/api/v2/orgs",org=f.ORG),admin)["orgs"]
+    if len(orgs)!=1 or orgs[0]["name"]!=f.ORG:raise RuntimeError("Unexpected Influx org")
+    org=orgs[0]["id"]
+    def find(name):
+        rows=f.api(f.path_query("/api/v2/buckets",orgID=org,name=name),admin)["buckets"]
+        matches=[b for b in rows if b["name"]==name and b["orgID"]==org]
+        if len(matches)!=1:raise RuntimeError("Missing expected bucket")
+        return matches[0]["id"]
+    raw,derived=find("solar"),find(f.BUCKET)
+    permissions=[{"action":action,"resource":{"type":"buckets","id":bid,"orgID":org}}
+                 for action,bid in (("read",raw),("read",derived),("write",derived))]
+    def scope(p):return (p["action"],p["resource"]["type"],p["resource"].get("id"),p["resource"].get("orgID"))
+    if CREDENTIAL.exists():
+        cred=f.read_json(CREDENTIAL)
+        auth=f.api("/api/v2/authorizations/"+cred["auth_id"],admin)
+        if cred["location"]!=loc or auth.get("status")!="active" or auth.get("orgID")!=org or set(map(scope,auth["permissions"]))!=set(map(scope,permissions)):
+            raise RuntimeError("Existing analysis credential mismatch")
+    else:
+        auth=f.api("/api/v2/authorizations",admin,{"orgID":org,"description":UNIT,"permissions":permissions},"POST")
+        f.atomic(CREDENTIAL,json.dumps({"location":loc,"auth_id":auth["id"],"token":auth["token"]}).encode(),0o600)
+    os.chmod(CREDENTIAL,0o600)
+    LIB.mkdir(mode=0o755,parents=True,exist_ok=True)
+    targets={LIB/"analysis.py":Path(__file__).read_bytes(),Path("/etc/systemd/system")/(UNIT+".service"):SERVICE.encode(),
+             Path("/etc/systemd/system")/(UNIT+".timer"):TIMER.encode()}
+    for target,data in targets.items():
+        if target.exists() and target.read_bytes()!=data:raise RuntimeError("Different installed source; review replacement")
+    for target,data in targets.items():
+        if not target.exists():f.atomic(target,data,0o644)
+    if shutil.which("restorecon"):subprocess.run(["restorecon","-RF",str(LIB),str(CREDENTIAL),*[str(p) for p in targets]],check=True)
+    f.systemctl("daemon-reload")
+    f.systemctl("start",UNIT+".service")
+    f.systemctl("enable","--now",UNIT+".timer")
+    f.systemctl("list-timers",UNIT+".timer","--no-pager")
+    print("PASS: analysis enabled; no Pi writes, no raw bucket writes")
+
+def upgrade():
+    if os.geteuid()!=0 or socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    self_test()
+    target=LIB/"analysis.py"
+    previous=target.read_bytes()
+    candidate=Path(__file__).read_bytes()
+    def blob(data):return hashlib.sha1(("blob %d\0"%len(data)).encode()+data).hexdigest()
+    if blob((FORECAST_LIB/"forecast.py").read_bytes())!=SOURCE_BLOB:raise RuntimeError("Stage 1 identity mismatch")
+    if previous!=candidate and blob(previous)!="baf99034f54e75765122336fbed7d381bd8f9819":
+        raise RuntimeError("Unexpected installed analysis release")
+    for suffix,expected in ((".service",SERVICE),(".timer",TIMER)):
+        if (Path("/etc/systemd/system")/(UNIT+suffix)).read_text()!=expected:
+            raise RuntimeError("Unexpected installed unit")
+    if subprocess.run(["systemctl","is-enabled","--quiet",UNIT+".timer"]).returncode!=0:
+        raise RuntimeError("Expected enabled analysis timer")
+    if subprocess.run(["systemctl","is-active","--quiet",UNIT+".timer"]).returncode!=0:
+        raise RuntimeError("Expected active analysis timer")
+    f.systemctl("stop",UNIT+".timer")
+    changed=False
+    try:
+        state=subprocess.check_output(["systemctl","show","-p","ActiveState","--value",UNIT+".service"],text=True).strip()
+        if state!="inactive":raise RuntimeError("Analysis service not idle; retry after it completes")
+        if previous!=candidate:
+            backup=LIB/("analysis-"+blob(previous)+".py")
+            if backup.exists() and backup.read_bytes()!=previous:raise RuntimeError("Backup identity mismatch")
+            if not backup.exists():f.atomic(backup,previous,0o600)
+            f.atomic(target,candidate,0o644)
+            changed=True
+            if shutil.which("restorecon"):subprocess.run(["restorecon","-F",str(target)],check=True)
+        f.systemctl("start",UNIT+".service")
+        if target.read_bytes()!=candidate:raise RuntimeError("Installed identity mismatch")
+    except BaseException:
+        if changed:
+            f.atomic(target,previous,0o644)
+            if shutil.which("restorecon"):subprocess.run(["restorecon","-F",str(target)],check=True)
+            print("RESTORED previous analysis source; derived data already written is not rolled back",file=sys.stderr)
+        raise
+    finally:
+        f.systemctl("start",UNIT+".timer")
+    print("PASS: cadence-aware analysis release verified; timer active; Pi and stage 1 untouched")
+
+def self_test():
+    t=1795730400
+    assert t%3600==0
+    means={("system",m):1000.0 for m in range(t,t+3600,60)}
+    counts={k:47 for k in means}
+    a=observed(t,means,counts,50.0,2813,{"system":9})
+    assert a["system"]["quality"]=="covered" and a["system"]["observed_hour_kwh"]==1.0
+    assert a["@@MPPT_1@@"]["quality"]=="missing" and "observed_hour_kwh" not in a["@@MPPT_1@@"]
+    counts[("system",t)]=1
+    partial=observed(t,means,counts,99.0,2810,{"system":9})["system"]
+    assert partial["quality"]=="partial" and "observed_hour_kwh" not in partial and partial["curtailment_risk"]=="high_soc_possible"
+    counts[("system",t)]=41
+    gap_fail=observed(t,means,counts,50.0,2810,{"system":11})["system"]
+    assert gap_fail["quality"]=="partial" and "observed_hour_kwh" not in gap_fail
+    assert observed(t,means,counts,50.0,2810,{"system":9})["system"]["quality"]=="covered"
+    assert timestamp_gap([],t) is None
+    assert timestamp_gap([{"_time":utc(t+i)} for i in range(0,3600,2)],t)==2
+    assert timestamp_gap([{"_time":utc(t+i)} for i in range(11,3600,2)],t)==11
+    loc={"zip_code":"@@ZIP_CODE@@","latitude":35.0,"longitude":-90.0}
+    def example(stamp):
+        return {"retrieved_epoch_ns":str(stamp),"target_start_epoch":str(t),"target_end_epoch":str(t+3600),
+                "zip_code":"@@ZIP_CODE@@","latitude":"35","longitude":"-90","missing_fields":"0","ghi_wm2":"400"}
+    w=select_weather([example(ns(t)-1),example(ns(t)+1),example(ns(t)-ns(60))],t,1,loc)
+    assert w["forecast_retrieved_epoch_ns"]==ns(t)-1
+    assert select_weather([example(ns(t)-ns(1600))],t,1,loc) is None
+    assert select_weather([example(ns(t)-1)],t,6,loc) is None
+    points=make_points(t,a,{1:w,6:None})
+    assert len(points)==10
+    assert all("training_eligible=false" in p for p in points)
+    assert analysis_field(True)=="true" and analysis_field(False)=="false"
+    assert analysis_field(0)=="0i" and analysis_field(1.0)=="1.0"
+    print("PASS: covered-minute integration, missing data, lead-time alignment, no lookahead, and line protocol")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--self-test",action="store_true")
+    p.add_argument("--install",action="store_true")
+    p.add_argument("--upgrade",action="store_true")
+    p.add_argument("--hours",type=int,default=2)
+    args=p.parse_args()
+    try:
+        if args.self_test:self_test()
+        elif args.install:install()
+        elif args.upgrade:upgrade()
+        elif 1<=args.hours<=6:collect(args.hours)
+        else:raise ValueError("Invalid hour count")
+    except Exception as exc:
+        # Self-tests use synthetic data only; a traceback here cannot expose live credentials.
+        if args.self_test:
+            import traceback
+            traceback.print_exc()
+        print("STOP: solar analysis "+type(exc).__name__,file=sys.stderr)
+        sys.exit(1)

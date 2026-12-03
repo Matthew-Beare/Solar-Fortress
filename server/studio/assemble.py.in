@@ -1,0 +1,80 @@
+"""Compose the recovered Mission Control shell with the isolated History Lab.
+The original recovered HTML is never edited on disk or on the Pi.
+"""
+def replace_once(s, old, new):
+    if s.count(old)!=1:
+        raise ValueError("Mission Control integration anchor missing or ambiguous: "+old[:70])
+    return s.replace(old,new,1)
+
+def mission_page(original):
+    original=replace_once(original,'<button data-view="systems"', '<button data-view="archive" aria-label="Historical Analytics" title="Historical Analytics" aria-pressed="false"><span class="ico">◷</span><span class="name">Historical Analytics</span></button>\n<button data-view="systems"')
+    original=replace_once(original,'<section id="systems" class="view view-content">','''<section id="archive" class="view view-content">
+<div class="inner-header"><div class="eyebrow">ENGINEERING / RECORDED TELEMETRY</div><h2>Historical Analytics</h2><p>Server-side InfluxDB history. Independent of the Pi recorder.</p></div>
+<iframe id="archiveFrame" title="Historical analytics" style="display:block;width:100%;height:900px;border:0;overflow:auto;background:transparent" loading="lazy"></iframe>
+</section>
+<section id="systems" class="view view-content">''')
+    original=replace_once(original,"id==='analytics'?'Live Analytics Lab':'System Health & Diagnostics'","id==='analytics'?'Live Analytics Lab':id==='archive'?'Historical Analytics':'System Health & Diagnostics'")
+    original=replace_once(original,"if(id==='analytics'){explorerAutoScroll=true;renderExplorer();}","""if(id==='analytics'){explorerAutoScroll=true;renderExplorer();}
+  if(id==='archive'){const frame=$('archiveFrame');if(!frame.getAttribute('src'))frame.src='/archive';}""")
+    original=replace_once(original,"v0.2.8 / LIVE EDITION","v0.2.8 / SERVER ANALYTICS EDITION")
+    original=replace_once(original,'<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@</span>','<span>@@SITE_NAME_UPPER@@ • @@ZIP_CODE@@ · <a href="http://@@EDGE_IPV4@@:8080/" style="color:#8fb9d7">Local Pi console</a></span>')
+    original=replace_once(original,'<button data-view="systems"', '<button data-view="services" aria-label="Service Directory" title="Service Directory" aria-pressed="false"><span class="ico">▦</span><span class="name">Services</span></button>\n<button data-view="systems"')
+    original=replace_once(original,"id==='archive'?'Historical Analytics':'System Health & Diagnostics'","id==='archive'?'Historical Analytics':id==='services'?'Service Directory':'System Health & Diagnostics'")
+    original=replace_once(original,'<section id="systems" class="view view-content">','''<section id="services" class="view view-content"><div class="inner-header"><div class="eyebrow">SOLAR FORTRESS / SERVICES</div><h2>Services</h2></div>
+<div class="panel panel-pad"><div class="service-links">
+<a href="http://@@EDGE_IPV4@@:8080/">Mission Control (Local)</a>
+<a href="http://@@SERVER_IPV4@@:3000/">Grafana</a>
+<a href="http://@@SERVER_IPV4@@:8086/">InfluxDB</a>
+<a href="http://@@SERVER_IPV4@@:19090/">Prometheus</a>
+<a href="http://@@SERVER_IPV4@@:9180/health">Collector</a></div></div></section>
+<section id="systems" class="view view-content">''')
+    original=replace_once(original,'<section class="view active" id="overview">','''<section class="view active" id="overview">
+<div class="panel decision-panel" style="padding:15px 17px;margin-bottom:12px">
+<div class="eyebrow">OPERATING STATE / OBSERVED</div><div class="decision-main"><strong id="decisionMode">Awaiting telemetry</strong><span id="decisionSince">Checking recorded history</span></div>
+<div class="decision-detail" id="decisionContext">SOC and cutoff are reported by the Pi.</div>
+<div class="decision-detail" id="decisionBoundary">Transition time not yet available.</div>
+</div>''')
+    original=replace_once(original,"</style></head>",""" .decision-main{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:7px 0}.decision-main strong{font-size:19px;color:#f6c56a}.decision-main span,.decision-detail{font-size:12px;color:#9bb5cb;line-height:1.65}.service-links{display:grid;gap:7px;margin-top:14px}.service-links a{display:block;padding:11px 12px;border:1px solid #30465b;border-radius:8px;background:#0c2032;color:#b9d7e9;text-decoration:none}.service-links a:hover{border-color:#68c5ff;color:white}
+</style></head>""")
+    original=replace_once(original,"clock();renderHealth(healthState());renderMiniCharts();renderExplorer();",'''let observedState=null;
+async function refreshObserved(){
+ try{const r=await fetch('/api/observed-mode',{cache:'no-store'});if(!r.ok)throw Error();observedState=await r.json();}
+ catch(e){observedState=null;}
+}
+function renderDecision(){
+ const live=healthState().live, d=sample;
+ txt('decisionMode',live&&d&&d.mode?d.mode:'LIVE MODE UNAVAILABLE');
+ txt('decisionContext',live&&d?'Battery SOC '+fmt(d.soc,1,'%')+' · Reported cutoff '+fmt(d.cutoff_soc,1,'%')+' · AC policy '+(d.ac_policy||'UNKNOWN'):'No fresh electrical snapshot.');
+ const o=observedState;
+ if(!live||!d||!o||o.mode!==d.mode||!Number.isFinite(o.latest)||Date.now()/1000-o.latest>150){
+  txt('decisionSince','Observation unavailable');txt('decisionBoundary','State history unavailable.');return;
+ }
+ const when=t=>dt(t*1000,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true})+' ET';
+ txt('decisionSince','Observed since '+when(o.observed_since));
+ txt('decisionBoundary',o.boundary==='different-mode'?'Previous different mode observed '+when(o.previous_observation)+'; first matching sample '+when(o.observed_since)+'.':o.boundary==='data-gap'?'Earlier history interrupted.':'No earlier transition in available history.');
+}
+refreshObserved();setInterval(refreshObserved,60000);setInterval(renderDecision,1000);
+clock();renderHealth(healthState());renderMiniCharts();renderExplorer();''')
+    return original
+
+def archive_page(original):
+    start=original.index("<header>")
+    end=original.index('<div class="sectionhead"><div><div class="eyebrow">Historical analytics')
+    original=original[:start]+"<main>"+original[end:]
+    original=replace_once(original,"<h2>History Lab</h2>","<h2>Graph builder</h2>")
+    original=replace_once(original,'Read-only analytics · no electrical control authority','InfluxDB history · read-only')
+    original=replace_once(original,'await live();setInterval(live,3000);','')
+    original=replace_once(original,'get("/api/history?"+q)','get("/api/archive?"+q)')
+    original=replace_once(original,"#10141b","#07111e")
+    original=replace_once(original,"--panel:#191f28","--panel:#0e1b2b")
+    original=replace_once(original,"--edge:#2c3543","--edge:#30465b")
+    original=replace_once(original,"--gold:#f2c46d","--gold:#f6c56a")
+    original=replace_once(original,"--green:#65d9b0","--green:#48ddaf")
+    original=replace_once(original,"--blue:#72c9f5","--blue:#68c5ff")
+    original=replace_once(original,"</style>","""body{background:transparent}main{max-width:none;padding:0 0 12px}.card,.chart,.controls{background:linear-gradient(148deg,rgba(19,38,55,.97),rgba(8,19,31,.98))}.sectionhead:first-child{margin-top:0}
+</style>""")
+    original=replace_once(original,"</script></body></html>","""if(window.parent!==window&&typeof ResizeObserver==='function'){
+new ResizeObserver(()=>{try{const f=window.frameElement;if(f)f.style.height=Math.max(600,document.body.scrollHeight+12)+'px'}catch(e){}}).observe(document.querySelector('main'));
+}
+</script></body></html>""")
+    return original

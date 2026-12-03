@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""VM102 solar weather forecast capture. No actuator, no Pi writes, no modelled kWh."""
+import argparse
+import csv
+import datetime as dt
+import io
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+ORG = "solar-fortress"
+BUCKET = "solar-forecast"
+MEASUREMENT = "solar_weather_forecast"
+SITE = "@@SITE_SLUG@@"
+INFLUX = "http://127.0.0.1:8086"
+API = "https://api.open-meteo.com/v1/forecast"
+ROOT = Path("/etc/@@SERVICE_NAMESPACE@@")
+VAULT = ROOT / "credentials.json"
+STORM_CONFIG = ROOT / "storm.json"
+LOCATION = Path("/var/lib/@@SERVICE_NAMESPACE@@-storm/zip-location.json")
+CREDENTIAL = ROOT / "solar-forecast-credential.json"
+LIB = Path("/usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast")
+UNIT = "@@SERVICE_NAMESPACE@@-forecast"
+TZ = ZoneInfo("America/New_York")
+FIELDS = {
+    "shortwave_radiation": ("ghi_wm2", "W/m²", 0, 1600),
+    "direct_normal_irradiance": ("dni_wm2", "W/m²", 0, 1600),
+    "diffuse_radiation": ("diffuse_wm2", "W/m²", 0, 1600),
+    "cloud_cover": ("cloud_percent", "%", 0, 100),
+    "temperature_2m": ("temperature_c", "°C", -90, 70),
+    "precipitation": ("precipitation_mm", "mm", 0, 1000),
+}
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+def request(url, token=None, data=None, method=None, accept="application/json", ctype="application/json"):
+    headers = {"Accept": accept, "User-Agent": "SolarFortress/1.0 forecast monitoring"}
+    if token:
+        headers["Authorization"] = "Token " + token
+    if data is not None:
+        headers["Content-Type"] = ctype
+    with OPENER.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=30) as response:
+        raw = response.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("Oversize response")
+    return raw
+
+def api(path, token, body=None, method=None):
+    raw = request(INFLUX + path, token, None if body is None else json.dumps(body).encode(), method)
+    return json.loads(raw) if raw else None
+
+def path_query(path, **params):
+    return path + "?" + urllib.parse.urlencode(params)
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def valid_num(v, lower, upper):
+    return type(v) in (int, float) and math.isfinite(v) and lower <= v <= upper
+
+def location():
+    cfg, loc = read_json(STORM_CONFIG), read_json(LOCATION)
+    zip_code = cfg["zip_code"]
+    if not isinstance(zip_code, str) or len(zip_code) != 5 or not zip_code.isascii() or not zip_code.isdigit():
+        raise ValueError("Invalid configured ZIP")
+    if loc["zip_code"] != zip_code or not valid_num(loc["latitude"], -90, 90) or not valid_num(loc["longitude"], -180, 180):
+        raise ValueError("Storm location cache does not match active ZIP")
+    return {"zip_code": zip_code, "latitude": loc["latitude"], "longitude": loc["longitude"]}
+
+def forecast_url(loc):
+    return API + "?" + urllib.parse.urlencode({
+        "latitude": loc["latitude"], "longitude": loc["longitude"],
+        "hourly": ",".join(FIELDS), "timezone": "GMT", "timeformat": "unixtime",
+        "temperature_unit": "celsius", "precipitation_unit": "mm", "forecast_days": 4,
+    })
+
+def parse_forecast(payload, retrieved_ns):
+    """Radiation and precipitation refer to the preceding hour, not the next hour."""
+    now = retrieved_ns // 1_000_000_000
+    if payload.get("utc_offset_seconds") != 0:
+        raise ValueError("Unexpected UTC offset")
+    h, units = payload["hourly"], payload["hourly_units"]
+    epochs = h["time"]
+    if not isinstance(epochs, list) or not 48 <= len(epochs) <= 120:
+        raise ValueError("Unexpected forecast horizon")
+    if any(type(t) is not int or t % 3600 for t in epochs) or any(b-a != 3600 for a,b in zip(epochs, epochs[1:])):
+        raise ValueError("Non-contiguous hourly UTC timestamps")
+    for k, (_, unit, _, _) in FIELDS.items():
+        if units.get(k) != unit or not isinstance(h.get(k), list) or len(h[k]) != len(epochs):
+            raise ValueError("Unexpected forecast units or shape: " + k)
+    result = []
+    for i, end in enumerate(epochs):
+        start = end - 3600
+        if start < now or start >= now + 48*3600:
+            continue
+        row = {"target_start_epoch": start, "target_end_epoch": end}
+        missing = 0
+        for k, (name, _, lower, upper) in FIELDS.items():
+            value = h[k][i]
+            if value is None:
+                missing += 1
+                continue
+            if not valid_num(value, lower, upper):
+                raise ValueError("Invalid forecast value: " + k)
+            row[name] = float(value)
+        row["missing_fields"] = missing
+        # The midpoint identifies the local day of this complete UTC interval.
+        row["target_local_date"] = dt.datetime.fromtimestamp(start+1800, TZ).date().isoformat()
+        result.append(row)
+    if len(result) != 48:
+        raise ValueError("Incomplete forward 48-hour horizon")
+    if not any("ghi_wm2" in row for row in result):
+        raise ValueError("No usable solar radiation forecast")
+    return result
+
+def field_value(v):
+    if type(v) is int:
+        return str(v) + "i"
+    if type(v) is float and math.isfinite(v):
+        return repr(v)
+    if isinstance(v, str) and "\n" not in v and "\r" not in v:
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    raise ValueError("Invalid line protocol field")
+
+def lines(rows, retrieved_ns, loc):
+    output = []
+    for slot, row in enumerate(rows):
+        fields = dict(row, retrieved_epoch_ns=retrieved_ns, latitude=float(loc["latitude"]), longitude=float(loc["longitude"]), zip_code=loc["zip_code"])
+        encoded = ",".join(k+"="+field_value(v) for k,v in fields.items())
+        output.append(f"{MEASUREMENT},site={SITE},provider=open-meteo,slot={slot} {encoded} {retrieved_ns}")
+    return ("\n".join(output)+"\n").encode()
+
+def count_capture(token, stamp):
+    flux = ('from(bucket:"'+BUCKET+'") |> range(start:time(v:'+str(stamp)+'),stop:time(v:'+str(stamp+1)+'))'
+            ' |> filter(fn:(r)=>r._measurement=="'+MEASUREMENT+'" and r.site=="'+SITE+'" and r._field=="target_end_epoch")'
+            ' |> group() |> count()')
+    raw = request(INFLUX+path_query("/api/v2/query", org=ORG), token,
+                  json.dumps({"query": flux, "type":"flux"}).encode(), accept="application/csv")
+    header = None
+    values = []
+    for row in csv.reader(io.StringIO(raw.decode("utf-8"))):
+        if not row or row[0].startswith("#"):
+            continue
+        if "_value" in row:
+            header = row
+        elif header and len(row)==len(header):
+            values.append(int(row[header.index("_value")]))
+    if len(values) != 1:
+        raise ValueError("Unexpected forecast readback")
+    return values[0]
+
+def collect():
+    if socket.gethostname().split(".")[0] != "@@SERVICE_NAMESPACE@@":
+        raise RuntimeError("Wrong host")
+    credential = read_json(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "forecast.json")
+    # Installer pins this representative ZIP point; changing the configured ZIP requires reconciliation.
+    loc = credential["location"]
+    raw = request(forecast_url(loc))
+    retrieved_ns = time.time_ns()
+    rows = parse_forecast(json.loads(raw), retrieved_ns)
+    payload = lines(rows, retrieved_ns, loc)
+    token = credential["token"]
+    request(INFLUX+path_query("/api/v2/write",org=ORG,bucket=BUCKET,precision="ns"),
+            token, payload, ctype="text/plain")
+    if count_capture(token, retrieved_ns) != len(rows):
+        raise RuntimeError("Forecast readback count mismatch")
+    print(f"PASS: {len(rows)} forecast hours persisted and read back; retrieval_ns={retrieved_ns}; ZIP={loc['zip_code']}; missing_fields={sum(r['missing_fields'] for r in rows)}")
+
+def atomic(path, data, mode):
+    fd, name = tempfile.mkstemp(prefix=".solar-forecast-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def bucket_info(admin, org_id):
+    found = []
+    for offset in range(0, 10000, 100):
+        buckets = api(path_query("/api/v2/buckets",orgID=org_id,limit=100,offset=offset),admin)["buckets"]
+        found.extend(b for b in buckets if b["name"]==BUCKET)
+        if len(buckets)<100:
+            break
+    else:
+        raise RuntimeError("Bucket inventory exceeded limit")
+    if len(found)>1:
+        raise RuntimeError("Ambiguous forecast bucket")
+    if found:
+        b=found[0]
+    else:
+        b=api("/api/v2/buckets",admin,{"orgID":org_id,"name":BUCKET,"retentionRules":[]},"POST")
+    if b["orgID"] != org_id or b["name"] != BUCKET or any(r.get("everySeconds",0)!=0 for r in b["retentionRules"]):
+        raise RuntimeError("Forecast bucket identity or retention mismatch")
+    return b
+
+SERVICE = """[Unit]
+Description=Solar Fortress independent solar forecast capture (read only electrical)
+After=network-online.target @@SERVICE_NAMESPACE@@-stack.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=forecast.json:/etc/@@SERVICE_NAMESPACE@@/solar-forecast-credential.json
+ExecStart=/usr/bin/python3 /usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast/forecast.py
+TimeoutStartSec=110
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=128M
+UMask=0077
+"""
+TIMER = """[Unit]
+Description=Capture solar forecast every 15 minutes
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+"""
+
+def systemctl(*args):
+    subprocess.run(["systemctl",*args],check=True)
+
+def install():
+    if os.geteuid()!=0 or socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":
+        raise RuntimeError("Installer requires root on VM102 @@SERVICE_NAMESPACE@@")
+    self_test()
+    loc = location()
+    admin = read_json(VAULT)["influx_admin_token"]
+    orgs = api(path_query("/api/v2/orgs",org=ORG),admin)["orgs"]
+    if len(orgs)!=1 or orgs[0]["name"]!=ORG:
+        raise RuntimeError("Unexpected Influx organization")
+    org_id = orgs[0]["id"]
+    bucket = bucket_info(admin,org_id)
+    permissions=[{"action":action,"resource":{"type":"buckets","id":bucket["id"],"orgID":org_id}} for action in ("read","write")]
+    if CREDENTIAL.exists():
+        cred = read_json(CREDENTIAL)
+        if cred["location"]!=loc:
+            raise RuntimeError("Forecast location changed; review before replacement")
+        auth = api("/api/v2/authorizations/"+cred["auth_id"],admin)
+        # InfluxDB 2.9 may redact stored tokens in GET responses.
+        # Scope is checked here; the stored token itself is verified by the service readback.
+        if auth.get("status")!="active" or auth.get("orgID")!=org_id:
+            raise RuntimeError("Existing forecast authorization mismatch")
+        expected={(p["action"],p["resource"]["type"],p["resource"]["id"],p["resource"]["orgID"]) for p in permissions}
+        actual={(p["action"],p["resource"]["type"],p["resource"].get("id"),p["resource"].get("orgID")) for p in auth["permissions"]}
+        if actual!=expected:
+            raise RuntimeError("Existing forecast authorization scope mismatch")
+    else:
+        auth = api("/api/v2/authorizations",admin,{"orgID":org_id,"description":UNIT,"permissions":permissions},"POST")
+        cred={"location":loc,"auth_id":auth["id"],"token":auth["token"]}
+        atomic(CREDENTIAL,json.dumps(cred).encode(),0o600)
+    os.chmod(CREDENTIAL,0o600)
+    LIB.mkdir(mode=0o755,parents=True,exist_ok=True)
+    destinations={LIB/"forecast.py":Path(__file__).read_bytes(),
+                  Path("/etc/systemd/system")/(UNIT+".service"):SERVICE.encode(),
+                  Path("/etc/systemd/system")/(UNIT+".timer"):TIMER.encode()}
+    for target,data in destinations.items():
+        if target.exists() and target.read_bytes()!=data:
+            raise RuntimeError("Refusing to overwrite a different installed release")
+    for target,data in destinations.items():
+        if not target.exists():
+            atomic(target,data,0o644)
+    if shutil.which("restorecon"):
+        subprocess.run(["restorecon","-RF",str(LIB),str(CREDENTIAL),str(Path("/etc/systemd/system")/(UNIT+".service")),str(Path("/etc/systemd/system")/(UNIT+".timer"))],check=True)
+    systemctl("daemon-reload")
+    systemctl("start",UNIT+".service")
+    systemctl("enable","--now",UNIT+".timer")
+    systemctl("list-timers",UNIT+".timer","--no-pager")
+    print("PASS: forecast capture enabled; no changes to Pi, storm or raw telemetry bucket")
+
+def self_test():
+    import copy
+    epoch = int(dt.datetime(2026,11,26,tzinfo=dt.timezone.utc).timestamp())
+    stamp = (epoch+123)*1_000_000_000
+    h={"time":[epoch+i*3600 for i in range(96)]}
+    units={}
+    for k,(_,unit,lower,upper) in FIELDS.items():
+        h[k]=[max(0,lower)]*96
+        units[k]=unit
+    data={"utc_offset_seconds":0,"hourly":h,"hourly_units":units}
+    rows=parse_forecast(data,stamp)
+    assert len(rows)==48 and rows[0]["target_start_epoch"]==epoch+3600
+    assert rows[0]["target_end_epoch"]==epoch+7200
+    assert rows[0]["target_local_date"]=="2026-11-25"
+    loc={"latitude":35.12,"longitude":-90.34,"zip_code":"@@ZIP_CODE@@"}
+    body=lines(rows,stamp,loc).decode()
+    assert len(body.splitlines())==48 and "slot=47" in body and "target_end_epoch=" in body
+    missing=copy.deepcopy(data)
+    missing["hourly"]["shortwave_radiation"][2]=None
+    assert parse_forecast(missing,stamp)[0]["missing_fields"]==1
+    for bad in ("unit","gap","bounds","horizon"):
+        invalid=copy.deepcopy(data)
+        if bad=="unit":invalid["hourly_units"]["shortwave_radiation"]="kW/m²"
+        if bad=="gap":invalid["hourly"]["time"][5]+=60
+        if bad=="bounds":invalid["hourly"]["cloud_cover"][3]=101
+        if bad=="horizon":
+            for k in invalid["hourly"]:invalid["hourly"][k]=invalid["hourly"][k][:48]
+        try:parse_forecast(invalid,stamp)
+        except ValueError:pass
+        else:raise AssertionError("Accepted "+bad)
+    print("PASS: forecast parsing, UTC alignment, local date, nulls, units, bounds and line protocol")
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--install",action="store_true")
+    args=parser.parse_args()
+    try:
+        if args.self_test:self_test()
+        elif args.install:install()
+        else:collect()
+    except Exception as exc:
+        # No tokens, raw response bodies, credentials or URLs in journald.
+        print("STOP: solar forecast "+type(exc).__name__,file=sys.stderr)
+        sys.exit(1)

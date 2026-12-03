@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""VM102 solar geometry and charge-state evidence; never controls equipment."""
+import argparse
+import calendar
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+UNIT="@@SERVICE_NAMESPACE@@-forecast-evidence"
+LIB=Path("/usr/local/libexec")/UNIT
+ANALYSIS=Path("/usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast-analysis")
+FORECAST=Path("/usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast")
+PINNED={"analysis.py":"6bd009271e92557eaa9dde2cc28d7f25606660e5","forecast.py":"9587fb70c6353f7359910e6454b1ccc267b8aa2e"}
+MEASUREMENT="solar_hour_evidence_v2"
+ASSETS=("system","@@MPPT_1@@","@@MPPT_2@@","@@MPPT_3@@","@@MPPT_4@@")
+REV="geometry-mppt-diagnostic-v2"
+MIN_COUNT=40
+MAX_GAP=10
+
+def solar_position(t,lat,lon):
+    """Approximate geometric sun position, UTC, north-clockwise azimuth."""
+    d=dt.datetime.fromtimestamp(t,dt.timezone.utc)
+    h=d.hour+d.minute/60+d.second/3600
+    g=2*math.pi/(366 if calendar.isleap(d.year) else 365)*(d.timetuple().tm_yday-1+(h-12)/24)
+    c,s=math.cos,math.sin
+    e=229.18*(0.000075+0.001868*c(g)-0.032077*s(g)-0.014615*c(2*g)-0.040849*s(2*g))
+    dec=0.006918-0.399912*c(g)+0.070257*s(g)-0.006758*c(2*g)+0.000907*s(2*g)-0.002697*c(3*g)+0.00148*s(3*g)
+    ha=math.radians(((h*60+e+4*lon)%1440)/4-180)
+    phi=math.radians(lat)
+    up=s(phi)*s(dec)+c(phi)*c(dec)*c(ha)
+    east=-c(dec)*s(ha)
+    north=c(phi)*s(dec)-s(phi)*c(dec)*c(ha)
+    return math.degrees(math.asin(max(-1,min(1,up)))),math.degrees(math.atan2(east,north))%360
+
+def geometry(start,loc):
+    positions=[solar_position(start+i*60+30,loc["latitude"],loc["longitude"]) for i in range(60)]
+    elev=[p[0] for p in positions]
+    mid,az=solar_position(start+1800,loc["latitude"],loc["longitude"])
+    return {"elevation_mid_deg":mid,"azimuth_mid_deg":az,
+            "elevation_min_deg":min(elev),"elevation_max_deg":max(elev),
+            "daylight_minutes":sum(v>0 for v in elev),
+            "sun_above_5deg_minutes":sum(v>5 for v in elev)}
+
+def state_evidence(samples,start):
+    counts={}
+    minutes=[0]*60
+    times=[]
+    for t,v in samples:
+        if not start<=t<start+3600 or (times and t<=times[-1]):
+            raise ValueError("Invalid state timestamp order")
+        if not math.isfinite(v) or v!=int(v) or not 0<=v<=255:
+            raise ValueError("Invalid state code")
+        times.append(t)
+        minutes[int((t-start)//60)]+=1
+        code=int(v)
+        counts[code]=counts.get(code,0)+1
+    gap=max(b-a for a,b in zip([start]+times,times+[start+3600]))
+    covered=bool(times) and all(MIN_COUNT<=n<=60 for n in minutes) and gap<=MAX_GAP
+    return {"state_samples":len(times),"state_gap_seconds":float(gap),
+            "state_covered":covered,"state_codes":",".join(str(k) for k in sorted(counts)) or "none",
+            "bulk_samples":counts.get(3,0),"off_samples":counts.get(0,0),
+            "fault_samples":counts.get(2,0),"regulated_samples":sum(counts.get(k,0) for k in (4,5,6,7,252)),
+            "other_samples":sum(n for k,n in counts.items() if k not in (0,2,3,4,5,6,7,252)),
+            "bulk_only":covered and set(counts)=={3}}
+
+def classify(g,actual,state):
+    if g["daylight_minutes"]==0:return "night"
+    if g["sun_above_5deg_minutes"]!=60:return "low_sun"
+    if actual.get("quality")!="covered" or actual.get("quality_revision")!="cadence-v2":return "power_coverage"
+    if actual.get("curtailment_risk")=="soc_unknown" or actual.get("curtailment_risk") is None:return "soc_unknown"
+    if actual.get("curtailment_risk")=="high_soc_possible":return "high_soc"
+    if actual.get("curtailment_risk")!="not_assessed":return "soc_unknown"
+    if not state["state_covered"]:return "state_coverage"
+    if state["fault_samples"]:return "fault"
+    if state["regulated_samples"]:return "regulation_possible"
+    if state["off_samples"]:return "daylight_off"
+    if not state["bulk_only"]:return "unknown_state"
+    return "bulk_candidate_unverified"
+
+# Provisional evidence thresholds, not training authorization or actuator policy.
+# 90% of the configured DC charge-current limit is conservatively considered
+# possible limiting. No claim that mode 2 proves unrestricted PV production.
+DIAGNOSTICS=("state_number","mpp_operation_mode","device_off_reason","error_code","charge_current_limit","current")
+def diagnostic_evidence(samples,start):
+    times=[];minutes=[0]*60
+    counts={"tracking_samples":0,"limited_samples":0,"mode_off_samples":0,
+            "device_off_samples":0,"error_samples":0,"near_current_limit_samples":0}
+    invalid=0
+    for t,row in samples:
+        if not start<=t<start+3600 or (times and t<=times[-1]):raise ValueError("Invalid diagnostic time")
+        times.append(t)
+        try:
+            state,mode,off,error,limit,current=(float(row[k]) for k in DIAGNOSTICS)
+            if not all(math.isfinite(x) for x in (state,mode,off,error,limit,current)):raise ValueError("Nonfinite")
+            if not (state==int(state) and 0<=state<=255 and mode in (0,1,2) and off==int(off) and 0<=off<=4294967295 and error==int(error) and 0<=error<=255 and 0<limit<=1000 and current>=0):raise ValueError("Invalid diagnostic")
+        except (KeyError,TypeError,ValueError,OverflowError):
+            invalid+=1;continue
+        minutes[int((t-start)//60)]+=1
+        counts["tracking_samples"]+=int(mode==2)
+        counts["limited_samples"]+=int(mode==1)
+        counts["mode_off_samples"]+=int(mode==0)
+        counts["device_off_samples"]+=int(off!=0)
+        counts["error_samples"]+=int(error!=0)
+        counts["near_current_limit_samples"]+=int(current>=0.9*limit)
+    gap=max(b-a for a,b in zip([start]+times,times+[start+3600]))
+    covered=bool(times) and not invalid and all(MIN_COUNT<=n<=60 for n in minutes) and gap<=MAX_GAP
+    return {**counts,"diagnostic_samples":len(times),"diagnostic_invalid_samples":invalid,
+            "diagnostic_gap_seconds":float(gap),"diagnostic_covered":covered,
+            "diagnostic_valid_minutes":sum(MIN_COUNT<=n<=60 for n in minutes)}
+def qualify(base,d):
+    if base!="bulk_candidate_unverified":return base
+    if not d["diagnostic_covered"]:return "diagnostic_coverage"
+    if d["error_samples"]:return "mppt_error"
+    if d["device_off_samples"] or d["mode_off_samples"]:return "mppt_off_possible"
+    if d["limited_samples"] or d["near_current_limit_samples"]:return "mppt_limit_possible"
+    if d["tracking_samples"]!=d["diagnostic_samples"]:return "mppt_mode_unknown"
+    return "tracking_candidate_unverified"
+def get_diagnostics(a,token,start,asset):
+    fields=" or ".join("r._field=="+json.dumps(k) for k in DIAGNOSTICS)
+    flux=(a.read_range("solar",a.ns(start),a.ns(start+3600))
+          +' |> filter(fn:(r)=>r.source=="venus" and r._measurement=="solar_mppt" and r.instance=='+json.dumps(asset)+' and ('+fields+'))'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value") |> sort(columns:["_time"]) |> limit(n:3601)')
+    rows=a.query(token,flux)
+    if len(rows)>3600:raise ValueError("Diagnostic series exceeds bound")
+    return diagnostic_evidence([(dt.datetime.fromisoformat(r["_time"].replace("Z","+00:00")).timestamp(),r) for r in rows],start)
+
+def load_dependencies():
+    for directory,name in ((ANALYSIS,"analysis.py"),(FORECAST,"forecast.py")):
+        data=(directory/name).read_bytes()
+        blob=hashlib.sha1(("blob %d\0"%len(data)).encode()+data).hexdigest()
+        if blob!=PINNED[name]:raise RuntimeError("Unexpected installed dependency "+name)
+    sys.path.insert(0,str(ANALYSIS))
+    import analysis as a
+    return a
+
+def get_states(a,token,start,asset):
+    flux=(a.read_range("solar",a.ns(start),a.ns(start+3600))
+          +' |> filter(fn:(r)=>r.source=="venus" and r._measurement=="solar_mppt" and r._field=="state_number" and r.instance=='+json.dumps(asset)+')'
+          +' |> keep(columns:["_time","_value"]) |> group() |> sort(columns:["_time"]) |> limit(n:3601)')
+    rows=a.query(token,flux)
+    if len(rows)>3600:raise ValueError("State series exceeds bound")
+    samples=[(dt.datetime.fromisoformat(r["_time"].replace("Z","+00:00")).timestamp(),float(r["_value"])) for r in rows]
+    return state_evidence(samples,start)
+
+def actual_rows(a,token,start):
+    flux=(a.read_range(a.f.BUCKET,a.ns(start),a.ns(start)+1)
+          +' |> filter(fn:(r)=>r._measurement=="'+a.ACTUAL+'" and r.site=="'+a.f.SITE+'")'
+          +' |> filter(fn:(r)=>r._field=="quality" or r._field=="quality_revision" or r._field=="curtailment_risk")'
+          +' |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value")')
+    out={}
+    for row in a.query(token,flux):
+        asset=row["asset"]
+        if asset not in ASSETS or asset in out:raise ValueError("Unexpected actual row")
+        out[asset]=row
+    return out
+
+def run_hour(a,cred,start):
+    token=cred["token"]
+    g=geometry(start,cred["location"])
+    actual=actual_rows(a,token,start)
+    states={asset:get_states(a,token,start,asset) for asset in ASSETS[1:]}
+    diagnostics={asset:get_diagnostics(a,token,start,asset) for asset in ASSETS[1:]}
+    classes={asset:qualify(classify(g,actual.get(asset,{}),state),diagnostics[asset]) for asset,state in states.items()}
+    points=[]
+    for asset,state in states.items():
+        fields={**g,**state,**diagnostics[asset],"evidence_revision":REV,"classification":classes[asset],
+                "training_eligible":False,"target_end_epoch":start+3600}
+        points.append(a.point(MEASUREMENT,",asset="+asset,fields,start))
+    system=actual.get("system",{})
+    status="night" if g["daylight_minutes"]==0 else "low_sun" if g["sun_above_5deg_minutes"]!=60 else "power_coverage" if system.get("quality")!="covered" or system.get("quality_revision")!="cadence-v2" else "tracking_candidate_unverified" if all(v=="tracking_candidate_unverified" for v in classes.values()) and system.get("curtailment_risk")=="not_assessed" else "array_or_soc_limit_possible"
+    points.append(a.point(MEASUREMENT,",asset=system",{**g,"evidence_revision":REV,"classification":status,
+                  "tracking_candidate_arrays":sum(v=="tracking_candidate_unverified" for v in classes.values()),
+                  "training_eligible":False,"target_end_epoch":start+3600},start))
+    a.f.request(a.f.INFLUX+a.f.path_query("/api/v2/write",org=a.f.ORG,bucket=a.f.BUCKET,precision="ns"),
+                token,("\n".join(points)+"\n").encode(),ctype="text/plain")
+    flux=(a.read_range(a.f.BUCKET,a.ns(start),a.ns(start)+1)
+          +' |> filter(fn:(r)=>r._measurement=="'+MEASUREMENT+'" and r.site=="'+a.f.SITE+'" and r._field=="classification")')
+    readback={r["asset"]:r["_value"] for r in a.query(token,flux)}
+    if readback!={**classes,"system":status}:raise RuntimeError("Evidence readback mismatch")
+    print("PASS: "+a.utc(start)+" daylight_minutes="+str(g["daylight_minutes"])+" classifications="+json.dumps(readback,sort_keys=True),flush=True)
+
+SERVICE="""[Unit]
+Description=Solar Fortress hourly geometry and charge-state evidence
+After=@@SERVICE_NAMESPACE@@-stack.service
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=analysis.json:/etc/@@SERVICE_NAMESPACE@@/solar-forecast-analysis-credential.json
+ExecStart=/usr/bin/python3 /usr/local/libexec/@@SERVICE_NAMESPACE@@-forecast-evidence/evidence.py
+TimeoutStartSec=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=128M
+UMask=0077
+"""
+TIMER="""[Unit]
+Description=Record solar geometry and charge-state evidence after hourly analysis
+[Timer]
+OnCalendar=*-*-* *:35:00
+Persistent=true
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+"""
+
+def collect():
+    if socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    a=load_dependencies()
+    cred=a.f.read_json(Path(os.environ["CREDENTIALS_DIRECTORY"])/"analysis.json")
+    end=(int(time.time())-900)//3600*3600
+    for start in range(end-7200,end,3600):run_hour(a,cred,start)
+
+def install():
+    if os.geteuid()!=0 or socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    self_test()
+    a=load_dependencies()
+    if a.f.read_json(a.CREDENTIAL)["location"]!=a.f.location():raise RuntimeError("Forecast location changed")
+    LIB.mkdir(mode=0o755,parents=True,exist_ok=True)
+    files={LIB/"evidence.py":Path(__file__).read_bytes(),
+           Path("/etc/systemd/system")/(UNIT+".service"):SERVICE.encode(),
+           Path("/etc/systemd/system")/(UNIT+".timer"):TIMER.encode()}
+    for path,data in files.items():
+        if path.exists() and path.read_bytes()!=data:raise RuntimeError("Different installed evidence source")
+    for path,data in files.items():
+        if not path.exists():a.f.atomic(path,data,0o644)
+    if shutil.which("restorecon"):subprocess.run(["restorecon","-RF",str(LIB),*[str(p) for p in files]],check=True)
+    a.f.systemctl("daemon-reload")
+    a.f.systemctl("start",UNIT+".service")
+    a.f.systemctl("enable","--now",UNIT+".timer")
+    a.f.systemctl("list-timers",UNIT+".timer","--no-pager")
+    print("PASS: evidence collection enabled; no Pi or raw telemetry writes")
+
+def self_test():
+    def stamp(y,m,d,h):return int(dt.datetime(y,m,d,h,tzinfo=dt.timezone.utc).timestamp())
+    lat,lon=35.12,-90.34
+    winter=solar_position(stamp(2026,12,21,17),lat,lon)
+    summer=solar_position(stamp(2026,6,21,17),lat,lon)
+    assert 28<winter[0]<32 and 75<summer[0]<79 and 165<winter[1]<195
+    assert solar_position(stamp(2026,12,21,5),lat,lon)[0]<0
+    t=stamp(2026,11,26,17)
+    g=geometry(t,{"latitude":lat,"longitude":lon})
+    assert g["daylight_minutes"]==60 and g["sun_above_5deg_minutes"]==60
+    night=geometry(stamp(2026,11,26,5),{"latitude":lat,"longitude":lon})
+    assert night["daylight_minutes"]==0
+    samples=[(t+i,3.0) for i in range(3600) if i%5!=4]
+    state=state_evidence(samples,t)
+    assert state["bulk_only"] and state["state_samples"]==2880
+    actual={"quality":"covered","quality_revision":"cadence-v2","curtailment_risk":"not_assessed"}
+    assert classify(g,actual,state)=="bulk_candidate_unverified"
+    assert classify(night,actual,state)=="night"
+    assert classify(g,{**actual,"curtailment_risk":"high_soc_possible"},state)=="high_soc"
+    assert classify(g,actual,state_evidence([],t))=="state_coverage"
+    assert classify(g,actual,state_evidence(samples[:100]+samples[120:],t))=="state_coverage"
+    for code,expected in ((4,"regulation_possible"),(5,"regulation_possible"),(252,"regulation_possible"),(0,"daylight_off"),(2,"fault"),(99,"unknown_state")):
+        assert classify(g,actual,state_evidence([(x,float(code)) for x,_ in samples],t))==expected
+    row=dict(state_number=3,mpp_operation_mode=2,device_off_reason=0,error_code=0,charge_current_limit=15,current=10)
+    def diag(**changes):
+        return diagnostic_evidence([(x,{**row,**changes}) for x,_ in samples],t)
+    base="bulk_candidate_unverified"
+    assert qualify(base,diag())=="tracking_candidate_unverified"
+    assert qualify(base,diag(mpp_operation_mode=1))=="mppt_limit_possible"
+    assert qualify(base,diag(current=13.5))=="mppt_limit_possible"
+    assert qualify(base,diag(error_code=1))=="mppt_error"
+    assert qualify(base,diag(device_off_reason=1))=="mppt_off_possible"
+    assert qualify(base,diag(mpp_operation_mode=0))=="mppt_off_possible"
+    assert qualify(base,diag(charge_current_limit=0))=="diagnostic_coverage"
+    assert qualify(base,diag(current=None))=="diagnostic_coverage"
+    assert qualify("night",diag())=="night"
+    assert qualify("high_soc",diag())=="high_soc"
+    assert qualify(base,diagnostic_evidence([],t))=="diagnostic_coverage"
+    print("PASS: geometry, state and co-observed MPPT diagnostics; training remains disabled")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--self-test",action="store_true")
+    p.add_argument("--install",action="store_true")
+    args=p.parse_args()
+    try:
+        if args.self_test:self_test()
+        elif args.install:install()
+        else:collect()
+    except Exception as exc:
+        if args.self_test:
+            import traceback
+            traceback.print_exc()
+        print("STOP: solar evidence "+type(exc).__name__,file=sys.stderr)
+        sys.exit(1)

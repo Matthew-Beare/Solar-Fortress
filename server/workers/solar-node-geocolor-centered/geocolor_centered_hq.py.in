@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Preview or cache geographically referenced NOAA GeoColor, no DB writes."""
+import base64,datetime as dt,io,json,os,re,sys,tempfile,time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import build_opener,ProxyHandler,HTTPRedirectHandler,Request
+from PIL import Image,ImageDraw,ImageFont
+BASE="https://satellitemaps.nesdis.noaa.gov/arcgis/rest/services/ABIGC_Last_24hr/ImageServer"
+MERGED=BASE.replace("ABIGC_Last_24hr","MERGEDGC_Last_24hr")
+STAR="https://cdn.star.nesdis.noaa.gov/GOES19/ABI/SECTOR/se/GEOCOLOR/"
+SOURCES={"east":BASE,"merged":MERGED,"regional":STAR}
+COLOR_SOURCES=("east","merged","regional")
+PAT=re.compile(rb"(?<![0-9])(\d{11})_GOES19-ABI-se-GEOCOLOR-1200x1200\.jpg")
+MAX_NEW_AGE=2700
+MAX_LOOP_AGE=5400
+PREFER_CENTERED_SECONDS=300
+DIR=Path("/var/lib/@@SERVICE_NAMESPACE@@-clouds")
+STATES=DIR/"states-v1.json"
+CACHE=DIR/"geocolor-centered.json"
+CENTER=(@@MAP_LONGITUDE@@,@@MAP_LATITUDE@@)
+BBOX=(CENTER[0]-4,CENTER[1]-2.4,CENTER[0]+4,CENTER[1]+2.4)
+W,H=960,720
+REV="noaa-goes-east-geocolor-centered-v1"
+MAX_JPEG=132*1024
+MAX_CACHE=1100*1024
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*a,**k):return None
+OPENER=build_opener(ProxyHandler({}),NoRedirect())
+def request(url,limit,timeout=14):
+    req=Request(url,headers={"User-Agent":"Solar-Fortress/1.1 (satellite viewer)",
+        "Cache-Control":"no-cache","Pragma":"no-cache"})
+    with OPENER.open(req,timeout=timeout) as r:
+        if r.status!=200:raise RuntimeError("Unexpected HTTP status")
+        b=r.read(limit+1)
+    if len(b)>limit:raise RuntimeError("Oversize NOAA response")
+    return b
+def get(route,params,limit,base=BASE):
+    return request(base+route+"?"+urlencode(params),limit)
+def catalog(source,now):
+    if source=="regional":
+        raw=request(STAR,8*1024*1024)
+        out={}
+        for m in PAT.finditer(raw):
+            stamp=m[1].decode("ascii")
+            try:t=int(dt.datetime.strptime(stamp,"%Y%j%H%M").replace(tzinfo=dt.timezone.utc).timestamp())
+            except ValueError:continue
+            if 0<=now-t<=86400:out[t]=m[0].decode("ascii")
+        return sorted(out.items(),reverse=True)
+    raw=get("/query",{"where":"category=1","outFields":"objectid,start_time,end_time","returnGeometry":"false","f":"json"},2*1024*1024,SOURCES[source])
+    d=json.loads(raw)
+    if d.get("error") or d.get("exceededTransferLimit"):raise RuntimeError("Incomplete NOAA catalog")
+    out={}
+    for f in d.get("features",[]):
+        a={k.lower():v for k,v in f["attributes"].items()}
+        try:t=int(a["start_time"])//1000;e=int(a["end_time"])//1000;oid=int(a["objectid"])
+        except (KeyError,ValueError,TypeError):continue
+        if 0<=now-t<=86400 and 0<=e-t<=1800 and oid>0:out[t]=oid
+    return sorted(out.items(),reverse=True)
+def discover(now):
+    results={};errors={}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending={source:pool.submit(catalog,source,now) for source in SOURCES}
+        for source,future in pending.items():
+            try:results[source]=future.result()
+            except Exception as e:
+                results[source]=[];errors[source]=type(e).__name__+": "+str(e)[:160]
+    print("CATALOG",json.dumps({s:{"newest":r[0][0] if r else None,"age_seconds":round(now-r[0][0]) if r else None,"count":len(r),"error":errors.get(s)} for s,r in results.items()}),flush=True)
+    return results
+def choose(catalogs,now):
+    usable=[(s,rows[0][0]) for s,rows in catalogs.items() if s in COLOR_SOURCES and rows and 0<=now-rows[0][0]<=MAX_NEW_AGE]
+    if not usable:return []
+    newest=max(t for _,t in usable)
+    # Prefer geographically centered imagery if it is within five minutes.
+    return [s for s,t in sorted(usable,key=lambda p:(p[1]>=newest-PREFER_CENTERED_SECONDS and p[0] in ("east","merged"),p[1],p[0]=="east"),reverse=True)]
+def xy(lon,lat,w=W,h=H):
+    return ((lon-BBOX[0])/(BBOX[2]-BBOX[0])*w,(BBOX[3]-lat)/(BBOX[3]-BBOX[1])*h)
+def boundaries():
+    with STATES.open("rb") as f:raw=f.read(4*1024*1024+1)
+    if len(raw)>4*1024*1024:raise RuntimeError("Oversize boundary cache")
+    d=json.loads(raw)
+    if d.get("error") or d.get("exceededTransferLimit"):raise RuntimeError("Invalid boundary cache")
+    names={f["attributes"]["NAME"] for f in d["features"]}
+    if not {"@@REGION_NAME@@","Virginia","North Carolina"}<=names:raise RuntimeError("Regional states missing")
+    return [[xy(*v[:2]) for v in ring] for f in d["features"] for ring in f["geometry"]["rings"] if len(ring)>=3]
+def render(oid,lines,source='east'):
+    if source=='regional':
+        raw=request(STAR+oid,4*1024*1024)
+        with Image.open(io.BytesIO(raw)) as src:
+            if src.format!='JPEG' or src.size!=(1200,1200):raise RuntimeError('Invalid regional JPEG')
+            im=src.convert('RGB')
+        if max(b-a for a,b in im.getextrema())<20:raise RuntimeError('Blank regional image')
+        return im
+    # Centered sources share the verified geographic bbox and boundary overlay.
+    raw=get("/exportImage",{
+        "bbox":",".join(map(str,BBOX)),"bboxSR":4326,"imageSR":4326,
+        "size":f"{W},{H}","adjustAspectRatio":"false","format":"jpg","compressionQuality":90,
+        "mosaicRule":json.dumps({"mosaicMethod":"esriMosaicLockRaster","lockRasterIds":[oid]},separators=(",",":")),
+        "f":"image"},4*1024*1024,SOURCES[source])
+    if raw[:2]!=b"\xff\xd8":
+        raise RuntimeError("NOAA did not return JPEG: "+raw[:300].decode("utf-8",errors="replace"))
+    with Image.open(io.BytesIO(raw)) as src:
+        if src.size!=(W,H):raise RuntimeError("Unexpected raster dimensions "+str(src.size))
+        im=src.convert("RGB")
+    if max(b-a for a,b in im.getextrema())<20:raise RuntimeError("Blank satellite image")
+    draw=ImageDraw.Draw(im)
+    for pts in lines:
+        draw.line(pts,fill=(15,24,36),width=3)
+        draw.line(pts,fill=(220,230,240),width=1)
+    x,y=xy(*CENTER)
+    draw.ellipse((x-7,y-7,x+7,y+7),outline=(13,21,31),width=5)
+    draw.ellipse((x-7,y-7,x+7,y+7),outline=(255,209,102),width=2)
+    # Fixed geographic marker is the ZIP reference point, not a house address.
+    font=ImageFont.load_default(size=15)
+    draw.text((x+13,y-10),"@@SITE_NAME@@",font=font,fill=(255,222,138),stroke_width=2,stroke_fill=(14,22,31))
+    return im
+def encode(im):
+    sizes=((960,960),(840,840),(720,720)) if im.width==im.height else ((W,H),(840,630),(720,540))
+    for size in sizes:
+        v=im if im.size==size else im.resize(size,Image.Resampling.LANCZOS)
+        for q in (88,80,72,64,55):
+            b=io.BytesIO();v.save(b,"JPEG",quality=q,optimize=True)
+            if len(b.getvalue())<=MAX_JPEG:return base64.b64encode(b.getvalue()).decode("ascii")
+    raise RuntimeError("Frame exceeds bounded cache budget")
+def existing():
+    try:
+        with CACHE.open("rb") as f:raw=f.read(MAX_CACHE+1)
+        if len(raw)>MAX_CACHE:return {}
+        d=json.loads(raw)
+        return d if d.get("revision")==REV else {}
+    except (OSError,ValueError):return {}
+def old_frames(d,source,now):
+    if d.get("source","east")!=source:return {}
+    return {f["epoch"]:f for f in d.get("frames",[]) if type(f.get("epoch")) is int and 0<=now-f["epoch"]<=MAX_LOOP_AGE and isinstance(f.get("jpeg"),str) and len(f["jpeg"])<=((MAX_JPEG+2)//3)*4}
+def publish(source,frames,catalogs,now):
+    if source not in COLOR_SOURCES:raise ValueError("Display requires GeoColor")
+    chosen=sorted(frames.values(),key=lambda f:f["epoch"])[-6:]
+    if not chosen:raise RuntimeError("No verified frames")
+    result={"revision":REV,"source":source,"view":"regional" if source=="regional" else "centered","product":"geocolor",
+      "center":None if source=="regional" else CENTER,"bbox":None if source=="regional" else BBOX,
+      "published_at":int(time.time()),"catalog_latest":{s:r[0][0] if r else None for s,r in catalogs.items()},
+      "frames":chosen}
+    raw=json.dumps(result,separators=(",",":"),allow_nan=False).encode()
+    while len(raw)>MAX_CACHE and len(chosen)>1:
+        chosen.pop(0);raw=json.dumps(result,separators=(",",":"),allow_nan=False).encode()
+    if len(raw)>MAX_CACHE:raise RuntimeError("Cache too large")
+    fd,tmp=tempfile.mkstemp(prefix=".geocolor-centered-",dir=DIR)
+    try:
+        with os.fdopen(fd,"wb") as f:os.fchmod(f.fileno(),0o644);f.write(raw);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,CACHE)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+    print("PUBLISHED",json.dumps({"source":source,"frames":len(chosen),"latest_epoch":chosen[-1]["epoch"],"age_seconds":round(time.time()-chosen[-1]["epoch"]),"bytes":len(raw)}),flush=True)
+def run(preview=False):
+    now=time.time();catalogs=discover(now);old=existing()
+    # A previously published cloud mask must not prevent an older color frame
+    # from replacing it. Never regress observation time within GeoColor.
+    if old.get("product","geocolor")!="geocolor" or old.get("source","east") not in COLOR_SOURCES:old={}
+    last=max((f.get("epoch",0) for f in old.get("frames",[]) if isinstance(f,dict)),default=0)
+    lines=None;selected=None;attempts=0
+    # Try the newest usable frame first. A failed raster does not veto newer
+    # valid frames or block trying the independent regional feed.
+    candidates=[]
+    for source in choose(catalogs,now):
+        candidates.extend((source,t,key) for t,key in catalogs[source][:3] if 0<=now-t<=MAX_NEW_AGE and t>=last)
+    # Prioritize latest candidate from each source before retrying older scans.
+    candidates.sort(key=lambda x:(x[1]+(PREFER_CENTERED_SECONDS if x[0] in ("east","merged") else 0),x[0] in COLOR_SOURCES,x[0]=="east"),reverse=True)
+    for source,t,key in candidates:
+        if attempts>=6:break
+        if t<last:continue
+        frames=old_frames(old,source,now)
+        if t not in frames:
+            attempts+=1
+            try:
+                if source in ("east","merged") and lines is None:lines=boundaries()
+                frames[t]={"epoch":t,"jpeg":encode(render(key,lines,source))}
+            except (OSError,ValueError,RuntimeError) as e:
+                print("REJECTED",source,t,type(e).__name__,str(e)[:180],flush=True);continue
+        if preview:
+            print(json.dumps({"source":source,"epoch":t,"jpeg":frames[t]["jpeg"]}));return
+        publish(source,frames,catalogs,now)
+        selected=(source,t,frames);break
+    if selected is None:
+        print("NO_FRESH_RASTER: retained original observation timestamps",flush=True)
+        raise SystemExit(75)
+    source,t,frames=selected
+    # Newest image is already durable/servable. Fill older animation frames
+    # separately with a bounded number of requests; no all-or-nothing gate.
+    history=0
+    for older,key in catalogs[source]:
+        if older>=t or older in frames or now-older>MAX_LOOP_AGE:continue
+        if len(frames)>=6 or history>=2:break
+        history+=1
+        try:
+            if source!="regional" and lines is None:lines=boundaries()
+            frames[older]={"epoch":older,"jpeg":encode(render(key,lines,source))}
+            publish(source,frames,catalogs,now)
+        except (OSError,ValueError,RuntimeError) as e:
+            print("BACKFILL_REJECTED",source,older,type(e).__name__,flush=True)
+    print("PASS: newest valid imagery published independently of loop completion",flush=True)
+def test():
+    assert abs(xy(*CENTER)[0]-W/2)<1e-7 and abs(xy(*CENTER)[1]-H/2)<1e-7
+    assert xy(BBOX[0],BBOX[3])==(0,0)
+    assert len(base64.b64decode(encode(Image.new("RGB",(W,H),(24,58,98)))))<=MAX_JPEG
+    assert choose({"east":[(900,1)],"merged":[(700,2)],"regional":[(1000,"a")]},1100)[0]=="east"
+    assert choose({"east":[(100,1)],"merged":[],"regional":[(1000,"a")]},1100)[0]=="regional"
+    assert choose({"east":[(100,1)],"merged":[],"regional":[]},5000)==[]
+    print("PASS: geometry, bounded image encoding, independent source choice")
+if __name__=="__main__":
+    if sys.argv[1:]==["preview"]:run(True)
+    elif sys.argv[1:]==["collect"]:run()
+    elif sys.argv[1:]==["catalog"]:discover(time.time())
+    elif sys.argv[1:]==["test"]:test()
+    else:raise SystemExit("preview, collect, catalog or test required")

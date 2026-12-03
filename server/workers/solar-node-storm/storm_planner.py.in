@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""VM102-only forecast and charging-cycle learning. Advisory, never actuator commands."""
+import datetime as dt,json,math,os,re,statistics,sys,time,urllib.parse,urllib.request,uuid
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import economics as e
+import storm_protocol as protocol
+ROOT=Path("/var/lib/@@SERVICE_NAMESPACE@@-storm")
+PUBLIC=ROOT/"public/summary.json"
+CONFIG=Path("/etc/@@SERVICE_NAMESPACE@@/storm.json")
+NWS="https://api.weather.gov"
+DEFAULTS=protocol.defaults()
+SEVERE={"Ice Storm Warning","Winter Storm Warning","Blizzard Warning","High Wind Warning",
+ "High Wind Watch","Winter Storm Watch","Blizzard Watch","Severe Thunderstorm Warning",
+ "Tornado Warning","Hurricane Warning","Tropical Storm Warning"}
+def now_iso(t):return dt.datetime.fromtimestamp(t,ZoneInfo("America/New_York")).isoformat(timespec="seconds")
+def stamp(s):
+    d=dt.datetime.fromisoformat(s.replace("Z","+00:00"))
+    if d.tzinfo is None:raise ValueError("Missing timezone")
+    return d.timestamp()
+def interval(s):
+    start,duration=s.split("/")
+    m=re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?",duration)
+    if not m or not any(m.groups()):raise ValueError("Unsupported NWS interval")
+    days,hours,minutes,seconds=(int(x or 0) for x in m.groups())
+    a=stamp(start);b=a+days*86400+hours*3600+minutes*60+seconds
+    if not 0<b-a<=7*86400:raise ValueError("Invalid interval")
+    return a,b
+def request(url):
+    p=urllib.parse.urlsplit(url)
+    if p.scheme!="https" or p.hostname!="api.weather.gov" or p.username or p.password or p.port not in (None,443):raise ValueError("Unexpected weather URL")
+    req=urllib.request.Request(url,headers={"User-Agent":"SolarFortress/1.0 (residential monitoring; NWS forecast consumer)","Accept":"application/geo+json"})
+    with e.opener.open(req,timeout=20) as r:raw=r.read(4*1024*1024+1)
+    if len(raw)>4*1024*1024:raise ValueError("Oversize forecast")
+    return json.loads(raw)
+def config():
+    raw=e.read(CONFIG,DEFAULTS)
+    return protocol.migrate(raw)
+def series(grid,name,kind):
+    obj=grid.get(name)
+    if not isinstance(obj,dict):return []
+    unit=obj.get("uom","").split(":")[-1]
+    scales={"length":{"mm":1/25.4,"cm":1/2.54,"m":1/.0254,"in":1},"wind":{"km_h-1":.621371,"m_s-1":2.236936,"mi_h-1":1,"mph":1,"kt":1.150779}}
+    if unit not in scales[kind]:raise ValueError("Unknown NWS unit: "+name)
+    result=[]
+    for row in obj.get("values",[]):
+        v=row.get("value")
+        if type(v) not in (int,float) or not math.isfinite(v) or v<0:continue
+        a,b=interval(row["validTime"]);result.append((a,b,v*scales[kind][unit]))
+    result.sort()
+    if any(x[1]>y[0] for x,y in zip(result,result[1:])):raise ValueError("Overlapping NWS intervals")
+    return result
+def coverage(rows,a,b):
+    cursor=a
+    for x,y,_ in rows:
+        if y<=cursor:continue
+        if x>cursor:return False
+        cursor=max(cursor,y)
+        if cursor>=b:return True
+    return False
+def hazards(grid,alerts,cfg,now):
+    horizon=now+cfg["forecast_window_hours"]*3600
+    hits=[];missing=[]
+    # Alerts independently qualify even if grid values are absent.
+    for item in alerts.get("features",[]):
+        p=item.get("properties",{})
+        if p.get("event") not in SEVERE or p.get("status")!="Actual":continue
+        a=stamp(p.get("onset") or p["effective"]);b=stamp(p.get("ends") or p["expires"])
+        if a<horizon and b>now:hits.append({"type":p["event"],"start":a,"end":b,"source":"NWS alert"})
+    for name,threshold,kind,label in (
+        ("snowfallAmount",cfg["snow_inches"],"length","Snow"),
+        ("iceAccumulation",cfg["ice_inches"],"length","Ice"),
+        ("windGust",cfg["wind_mph"],"wind","Wind gust"),
+        ("windSpeed",cfg["wind_mph"],"wind","Sustained wind")):
+        try:rows=series(grid,name,kind)
+        except (ValueError,KeyError,TypeError):rows=[]
+        if not coverage(rows,now,horizon):missing.append(name)
+        valid=[r for r in rows if r[1]>now and r[0]<horizon and r[2]>0]
+        if kind=="wind":
+            for a,b,v in valid:
+                if v>=threshold:hits.append({"type":label,"start":a,"end":b,"value":round(v,2),"unit":"mph","source":"NWS grid"})
+        else:
+            # Conservative rolling accumulation: include complete forecast bins
+            # intersecting the window rather than inventing sub-bin precipitation rates.
+            window=cfg["snow_window_hours"]*3600 if name=="snowfallAmount" else horizon-now
+            for a,b,v in valid:
+                group=[r for r in valid if r[1]>a and r[0]<a+window]
+                total=sum(r[2] for r in group)
+                if total>=threshold:
+                    hits.append({"type":label,"start":a,"end":max(r[1] for r in group),"value":round(total,2),"unit":"in","source":"NWS grid"})
+    return hits,missing
+def learn(samples):
+    """Accept only uninterrupted observed grid charging and a NEW shunt full event."""
+    cycles=[];start=None;prev=None;baseline=None;armed=False
+    for t,soc,charging,age in sorted(samples):
+        if prev is not None and not 0<t-prev<=90:start=None;baseline=None;armed=False
+        prev=t
+        if any(v is None for v in (soc,charging,age)) or not 0<=soc<=100 or age<0:
+            start=None;baseline=None;armed=False;continue
+        full_at=t-age
+        if start is not None and soc>=100 and full_at>baseline+120 and start<full_at<=t+2 and age<=120:
+            cycles.append(round((full_at-start)/3600,3));start=None;baseline=None;armed=False
+        if charging==1 and soc<100:
+            if start is None and armed:start=t;baseline=full_at;armed=False
+        else:start=None;baseline=None;armed=charging==0
+    return [x for x in cycles if 0<x<=168]
+def learned(cfg,now):
+    import sqlite3
+    db=ROOT/"charge-history.sqlite3"
+    samples=[]
+    if db.exists():
+        with sqlite3.connect(str(db),timeout=3) as conn:
+            samples=conn.execute("select stamp,soc,charging,full_age from samples where stamp>=? order by stamp",(now-cfg["learning_history_days"]*86400,)).fetchall()
+    result=learn(samples)
+    soc=samples[-1][1] if samples and 0<=now-samples[-1][0]<150 else None
+    recent=e.read(ROOT/"current-soc.json",{})
+    if protocol.number(recent.get("stamp")) and 0<=now-recent["stamp"]<150 and protocol.number(recent.get("soc")):soc=recent["soc"]
+    current=protocol.estimate(cfg,soc)
+    # Plan against reserve rather than assuming current SOC will persist for 48 hours.
+    calculated=protocol.estimate(cfg,min(soc,20) if soc is not None else 20)
+    measured=max(result) if len(result)>=cfg["learning_min_samples"] else None
+    lead=max(v for v in (measured,calculated) if v is not None) if measured is not None or calculated is not None else None
+    return {"checked_at":now,"cycles":len(result),"conservative_hours":lead,"estimated_hours":current,
+            "calculated_planning_hours":calculated,"learned_max_hours":measured,
+            "estimate_source":"calculated + learned" if measured is not None and calculated is not None else "learned" if measured is not None else "calculated" if calculated is not None else "capacity not configured",
+            "status":"learned" if measured is not None else "insufficient confirmed cycles",
+            "history_days":cfg["learning_history_days"],"minimum_cycles":cfg["learning_min_samples"],"recorded_samples":len(samples),"latest_sample":samples[-1][0] if samples else None}
+def decide(hits,missing,cfg,learning,now,prior):
+    result={"generated_at":now,"expires_at":now+cfg["plan_minutes"]*60,"advisory_only":True,
+            "forecast_complete":not missing,"missing_layers":missing,"learning":learning,
+            "recommended_mode":"normal","status":"No qualifying severe weather","hazards":hits[:20],
+            "storm_end":None,"recovery_until":None,"charge_start":None}
+    previous=prior.get("recovery_until") if prior.get("recommended_mode") in ("storm_precharge","storm_hold") else None
+    incident=prior.get("incident") if prior.get("recovery_until",0) and prior["recovery_until"]>now else None
+    result["incident"]=""
+    if hits:
+        first=min(h["start"] for h in hits);last=max(h["end"] for h in hits)
+        recovery=max(last+cfg["recovery_hours"]*3600,previous or 0)
+        lead=learning.get("conservative_hours")
+        charge_start=first-(lead+cfg["buffer_hours"])*3600 if lead is not None else now
+        result.update(storm_end=last,recovery_until=recovery,charge_start=charge_start,incident=incident or uuid.uuid4().hex,
+                      recommended_mode="storm_precharge" if previous or charge_start<=now else "normal",
+                      status="Storm preparation recommended" if previous or charge_start<=now else "Storm preparation scheduled")
+    elif previous and previous>now and not missing:
+        result.update(storm_end=prior.get("storm_end"),recovery_until=previous,
+                      recommended_mode="storm_hold",status="Storm recovery window",incident=incident or uuid.uuid4().hex)
+    elif missing:
+        result.update(status="Forecast incomplete; no clear-weather determination",recommended_mode="unknown")
+    return result
+def resolve_zip(zip_code):
+    """VM102 only: cache representative ZIP point; never fall back to a different ZIP."""
+    cache=ROOT/"zip-location.json"
+    old=e.read(cache,{})
+    def checked(v):
+        if v.get("zip_code")!=zip_code or not protocol.number(v.get("latitude")) or not protocol.number(v.get("longitude")) or not -90<=v["latitude"]<=90 or not -180<=v["longitude"]<=180 or not isinstance(v.get("place"),str) or not v["place"]:raise ValueError("Invalid ZIP location")
+        return v
+    try:return checked(old)
+    except (ValueError,TypeError,AttributeError):pass
+    url="https://api.zippopotam.us/us/"+zip_code
+    req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"SolarFortress/1.0"})
+    with e.opener.open(req,timeout=12) as r:raw=r.read(65537)
+    if len(raw)>65536:raise ValueError("Oversize ZIP lookup")
+    d=json.loads(raw)
+    if d.get("post code")!=zip_code or d.get("country abbreviation")!="US" or not isinstance(d.get("places"),list) or not d["places"]:raise ValueError("ZIP lookup mismatch")
+    place=d["places"][0]
+    value=checked({"zip_code":zip_code,"latitude":float(place["latitude"]),"longitude":float(place["longitude"]),"place":str(place["place name"])+", "+str(place["state abbreviation"]),"source":"Zippopotam.us / GeoNames"})
+    e.atomic(cache,value)
+    return value
+def main():
+    cfg=config();now=time.time();old=e.read(PUBLIC,{})
+    learning=learned(cfg,now)
+    if old.get("zip_code", "@@ZIP_CODE@@" if old.get("location")=="@@LEGACY_LATITUDE@@,@@LEGACY_LONGITUDE@@" else None)!=cfg["zip_code"]:old={}
+    location=None
+    if not cfg["enabled"]:
+        e.atomic(PUBLIC,{"generated_at":now,"expires_at":now+cfg["plan_minutes"]*60,"advisory_only":True,"status":"Storm planning disabled","recommended_mode":"normal","forecast_complete":False,"hazards":[],"learning":learning,"config_revision":protocol.revision(cfg)},0o644);return 0
+    try:
+        location=resolve_zip(cfg["zip_code"])
+        point=f'{location["latitude"]:.4f},{location["longitude"]:.4f}'
+        grid={};alerts={};errors=[]
+        try:
+            point_data=request(NWS+"/points/"+point)
+            grid=request(point_data["properties"]["forecastGridData"])["properties"]
+            if not -600<=now-stamp(grid["updateTime"])<=43200:raise ValueError("Stale grid forecast")
+        except Exception as exc:
+            grid={};errors.append("grid forecast")
+        try:
+            alerts=request(NWS+"/alerts/active?"+urllib.parse.urlencode({"point":point}))
+            if not isinstance(alerts.get("features"),list):raise ValueError("Invalid alerts response")
+        except Exception:
+            alerts={};errors.append("active alerts")
+        if len(errors)==2:raise RuntimeError("NWS unavailable")
+        hits,missing=hazards(grid,alerts,cfg,now)
+        result=decide(hits,missing+errors,cfg,learning,now,old)
+        result["weather_source"]="NWS";result["location"]=point
+        result["forecast_location"]=location["place"]+" "+cfg["zip_code"]
+        result["forecast_updated_at"]=grid.get("updateTime")
+    except Exception as exc:
+        # Do not renew an old recommendation on a failed forecast retrieval.
+        result={"generated_at":now,"expires_at":now,"advisory_only":True,"status":"Forecast unavailable: "+type(exc).__name__,
+                "recommended_mode":"unknown","forecast_complete":False,"hazards":[],"learning":learning,
+                "storm_end":old.get("storm_end"),"recovery_until":old.get("recovery_until"),"charge_start":None}
+        result.update(zip_code=cfg["zip_code"],config_revision=protocol.revision(cfg),location_error="ZIP "+cfg["zip_code"]+" could not be resolved" if location is None else "")
+        e.atomic(PUBLIC,result,0o644)
+        print(result["status"],file=sys.stderr);return 1
+    result["zip_code"]=cfg["zip_code"]
+    result["config_revision"]=protocol.revision(cfg)
+    e.atomic(PUBLIC,result,0o644)
+    print("PASS: "+result["status"]+"; "+str(len(hits))+" qualifying forecast intervals; "+str(learning["cycles"])+" confirmed charge cycles; advisory only")
+    return 0
+if __name__=="__main__":sys.exit(main())

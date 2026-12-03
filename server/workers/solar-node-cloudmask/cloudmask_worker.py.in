@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""GOES-19 ABI-L2-ACMC binary cloud mask. Bounded rendered-frame cache only."""
+import base64,datetime as dt,io,json,math,os,re,tempfile,time
+from pathlib import Path
+from urllib.parse import urlencode,quote
+from urllib.request import Request,build_opener,ProxyHandler,HTTPRedirectHandler
+import xml.etree.ElementTree as ET
+import numpy as np
+from netCDF4 import Dataset
+from pyproj import CRS,Transformer
+from PIL import Image,ImageDraw
+CACHE=Path("/var/lib/@@SERVICE_NAMESPACE@@-clouds/cloudmask.json")
+STATES=CACHE.with_name("states-v1.json")
+S3="https://noaa-goes19.s3.amazonaws.com/"
+CENSUS="https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/0/query"
+CENTER=(@@MAP_LONGITUDE@@,@@MAP_LATITUDE@@)
+BBOX=(CENTER[0]-4,CENTER[1]-2.4,CENTER[0]+4,CENTER[1]+2.4)
+W,H=640,480
+REV="noaa-goes19-acmc-v1"
+MAX_AGE=7200
+MAX_CACHE=1100*1024
+MAX_FRAME=180*1024
+KEY=re.compile(r"ABI-L2-ACMC/\d{4}/\d{3}/\d{2}/OR_ABI-L2-ACMC-M[346]_G19_s(\d{13})\d_e\d{14}_c\d{14}\.nc")
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*a,**k):return None
+OPENER=build_opener(ProxyHandler({}),NoRedirect())
+def get(url,limit,timeout=18):
+    with OPENER.open(Request(url,headers={"User-Agent":"Solar-Fortress/1.0"}),timeout=timeout) as r:
+        if r.status!=200:raise RuntimeError("HTTP status")
+        b=r.read(limit+1)
+    if len(b)>limit:raise RuntimeError("Response too large")
+    return b
+def atomic(p,b):
+    fd,name=tempfile.mkstemp(prefix=".cloudmask-",dir=p.parent)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            os.fchmod(f.fileno(),0o644);f.write(b);f.flush();os.fsync(f.fileno())
+        os.replace(name,p)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+def load(p,limit):
+    try:
+        with p.open("rb") as f:b=f.read(limit+1)
+        if len(b)<=limit:return json.loads(b)
+    except (OSError,ValueError):pass
+    return {}
+def scans(now):
+    out={}
+    for offset in (0,3600,7200):
+        stamp=dt.datetime.fromtimestamp(now-offset,dt.timezone.utc)
+        prefix=stamp.strftime("ABI-L2-ACMC/%Y/%j/%H/")
+        raw=get(S3+"?"+urlencode({"list-type":"2","prefix":prefix,"max-keys":1000}),1024*1024)
+        if b"<!ENTITY" in raw.upper():raise RuntimeError("Unexpected S3 XML")
+        root=ET.fromstring(raw)
+        if root.findtext("{*}IsTruncated")!="false":raise RuntimeError("Incomplete S3 listing")
+        for c in root.findall("{*}Contents"):
+            k=c.findtext("{*}Key") or "";m=KEY.fullmatch(k)
+            if not m or not k.startswith(prefix):continue
+            t=int(dt.datetime.strptime(m[1],"%Y%j%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp())
+            if 0<=now-t<=MAX_AGE and 0<int(c.findtext("{*}Size") or 0)<=32*1024*1024:out[t]=max(k,out.get(t,""))
+    chosen=[]
+    for t in sorted(out,reverse=True):
+        if not chosen or chosen[-1]-t>=540:chosen.append(t)
+        if len(chosen)==6:break
+    if not chosen or now-chosen[0]>2700:raise RuntimeError("No fresh GOES-19 ACMC scans")
+    return [(t,out[t]) for t in reversed(chosen)]
+def boundaries():
+    d=load(STATES,4*1024*1024)
+    if d.get("features") and not d.get("exceededTransferLimit"):return d
+    params={"where":"1=1","geometry":",".join(map(str,BBOX)),"geometryType":"esriGeometryEnvelope","inSR":4326,"outSR":4326,"spatialRel":"esriSpatialRelIntersects","outFields":"NAME","returnGeometry":"true","maxAllowableOffset":0.015,"f":"json"}
+    raw=get(CENSUS+"?"+urlencode(params),4*1024*1024)
+    d=json.loads(raw)
+    if d.get("error") or d.get("exceededTransferLimit") or not 4<=len(d.get("features",[]))<=25:raise RuntimeError("Unexpected state boundary response")
+    names={f["attributes"]["NAME"] for f in d["features"]}
+    if not {"@@REGION_NAME@@","Virginia","North Carolina"}<=names:raise RuntimeError("Expected regional states missing")
+    atomic(STATES,raw)
+    return d
+def xy(lon,lat):
+    return ((lon-BBOX[0])/(BBOX[2]-BBOX[0])*W,(BBOX[3]-lat)/(BBOX[3]-BBOX[1])*H)
+def geography(d):
+    base=Image.new("RGB",(W,H),(21,49,70));draw=ImageDraw.Draw(base);lines=[]
+    for f in d["features"]:
+        for ring in f["geometry"]["rings"]:
+            pts=[xy(*v[:2]) for v in ring]
+            if len(pts)<3:continue
+            draw.polygon(pts,fill=(38,68,61))
+            lines.append(pts)
+    return base,lines
+def nearest(axis,points):
+    if len(axis)<2 or not np.all(np.isfinite(axis)):raise RuntimeError("Invalid ABI coordinate axis")
+    delta=np.diff(axis)
+    if not (np.all(delta>0) or np.all(delta<0)):raise RuntimeError("Nonmonotonic coordinate axis")
+    if delta[0]<0:return len(axis)-1-nearest(axis[::-1],points)
+    if np.any(points<axis[0]) or np.any(points>axis[-1]):raise RuntimeError("Map outside ABI grid")
+    r=np.searchsorted(axis,points).clip(1,len(axis)-1);l=r-1
+    return np.where(points-axis[l]<=axis[r]-points,l,r)
+def mask_from_file(path):
+    with Dataset(path) as d:
+        if "G19" not in str(getattr(d,"platform_ID","")) and "GOES-19" not in str(getattr(d,"platform_ID","")):raise RuntimeError("Unexpected satellite identity")
+        v=d.variables["BCM"];q=d.variables["DQF"];p=d.variables["goes_imager_projection"]
+        if v.dimensions!=("y","x") or q.dimensions!=v.dimensions:raise RuntimeError("Unexpected BCM grid")
+        if v.size>20_000_000:raise RuntimeError("Unexpected grid size")
+        flags=dict(zip(str(v.flag_meanings).lower().split(),np.asarray(v.flag_values).astype(int).tolist()))
+        clear=[val for name,val in flags.items() if "clear" in name and "cloud" not in name]
+        cloudy=[val for name,val in flags.items() if "cloud" in name and "clear" not in name]
+        # Official BCM binary flags; do not guess if metadata changes.
+        if len(clear)!=1 or len(cloudy)!=1 or clear[0]==cloudy[0]:raise RuntimeError("Unexpected BCM flags "+str(flags))
+        quality=dict(zip(str(q.flag_meanings).lower().split(),np.asarray(q.flag_values).astype(int).tolist()))
+        good=[val for name,val in quality.items() if "good" in name]
+        if good!=[0]:raise RuntimeError("Unexpected DQF flags "+str(quality))
+        h=float(p.perspective_point_height);lon0=float(p.longitude_of_projection_origin)
+        if not 35e6<h<36e6 or not -80<lon0<-70 or str(p.sweep_angle_axis)!="x":raise RuntimeError("Unexpected GOES projection")
+        crs=CRS.from_cf({k:p.getncattr(k) for k in p.ncattrs()})
+        tx=Transformer.from_crs("EPSG:4326",crs,always_xy=True)
+        lon,lat=np.meshgrid(BBOX[0]+(np.arange(W)+.5)*(BBOX[2]-BBOX[0])/W,BBOX[3]-(np.arange(H)+.5)*(BBOX[3]-BBOX[1])/H)
+        xx,yy=tx.transform(lon,lat)
+        if not np.all(np.isfinite(xx)) or not np.all(np.isfinite(yy)):raise RuntimeError("Projection failed")
+        x=np.asarray(d.variables["x"][:]);y=np.asarray(d.variables["y"][:])
+        if str(d.variables["x"].units)!="rad" or str(d.variables["y"].units)!="rad":raise RuntimeError("Unexpected fixed grid units")
+        ix=nearest(x,xx/h);iy=nearest(y,yy/h)
+        x0,x1=int(ix.min()),int(ix.max())+1;y0,y1=int(iy.min()),int(iy.max())+1
+        a=np.ma.asarray(v[y0:y1,x0:x1]).astype(np.int16).filled(-1)[iy-y0,ix-x0]
+        quality=np.ma.asarray(q[y0:y1,x0:x1]).astype(np.int16).filled(-1)[iy-y0,ix-x0]
+        out=np.full((H,W),2,dtype=np.uint8)
+        out[(quality==0)&(a==clear[0])]=0
+        out[(quality==0)&(a==cloudy[0])]=1
+        if np.all(out==2):raise RuntimeError("No good-quality regional observations")
+        return out
+def render(mask,base,lines):
+    pixels=np.array(base)
+    pixels[mask==1]=(231,237,243)
+    pixels[mask==2]=(104,100,121)
+    im=Image.fromarray(pixels);draw=ImageDraw.Draw(im)
+    for pts in lines:
+        draw.line(pts,fill=(27,39,48),width=3)
+        draw.line(pts,fill=(132,161,178),width=1)
+    buf=io.BytesIO();im.save(buf,format="JPEG",quality=82,optimize=True)
+    raw=buf.getvalue()
+    if not 1024<=len(raw)<=MAX_FRAME:raise RuntimeError("Rendered JPEG size unexpected")
+    return base64.b64encode(raw).decode("ascii")
+def collect():
+    now=time.time();chosen=scans(now);base,lines=geography(boundaries())
+    old=load(CACHE,MAX_CACHE)
+    frames={x["epoch"]:x for x in old.get("frames",[]) if old.get("revision")==REV and isinstance(x.get("jpeg"),str) and len(x["jpeg"])<=245760}
+    for t,key in reversed(chosen):
+        if t in frames:continue
+        try:
+            raw=get(S3+quote(key,safe="/"),32*1024*1024)
+            with tempfile.NamedTemporaryFile(suffix=".nc") as f:
+                f.write(raw);f.flush();del raw
+                mask=mask_from_file(f.name)
+            frames[t]={"epoch":t,"jpeg":render(mask,base,lines)}
+            print("Rendered scan",t,"cloudy pixels",int(np.sum(mask==1)),"unknown pixels",int(np.sum(mask==2)),flush=True)
+        except (OSError,ValueError,RuntimeError,KeyError) as e:print("Scan rejected",t,type(e).__name__,str(e)[:250],flush=True)
+    if chosen[-1][0] not in frames:raise RuntimeError("Latest cloud mask not rendered")
+    selected=[frames[t] for t,_ in chosen if t in frames]
+    if len(selected)<2:raise RuntimeError("Not enough actual scans for loop")
+    while len(selected)>=2:
+        raw=json.dumps({"revision":REV,"center":CENTER,"bbox":BBOX,"frames":selected},separators=(",",":")).encode()
+        if len(raw)<=MAX_CACHE:
+            atomic(CACHE,raw);print("PASS: classified cloud loop frames=%d bytes=%d"%(len(selected),len(raw)),flush=True);return
+        selected.pop(0)
+    raise RuntimeError("Cloud cache exceeds limit")
+def test():
+    assert KEY.fullmatch("ABI-L2-ACMC/2026/331/03/OR_ABI-L2-ACMC-M6_G19_s20263310300121_e20263310302594_c20263310303512.nc")
+    assert xy(*CENTER)==(W/2,H/2) or np.allclose(xy(*CENTER),(W/2,H/2))
+    a=np.array([0.,1.,2.]);p=np.array([.1,1.9]);assert np.array_equal(nearest(a,p),[0,2]);assert np.array_equal(nearest(a[::-1],p),[2,0])
+    mask=np.zeros((H,W),dtype=np.uint8);mask[:,W//2:]=1
+    raw=base64.b64decode(render(mask,Image.new("RGB",(W,H),(38,68,61)),[]))
+    im=Image.open(io.BytesIO(raw));assert im.size==(W,H) and im.getpixel((W-20,20))[0]>220 and im.getpixel((20,20))[0]<60
+    print("PASS: key validation, projection indexing, centered geometry, mask palette",flush=True)
+if __name__=="__main__":
+    import sys
+    if sys.argv[1:]==["test"]:test()
+    elif sys.argv[1:]==["collect"]:collect()
+    else:raise SystemExit("test or collect required")

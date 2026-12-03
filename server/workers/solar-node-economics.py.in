@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""SmartSolar daily harvest and estimated retail value. No electrical control."""
+import csv,datetime as dt,decimal,hashlib,io,json,math,os,re,sys,time,urllib.parse,urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ=ZoneInfo("America/New_York")
+UTC=dt.timezone.utc
+SOURCE="https://brightridge.com/residential-services/billing-payment/electric-rates/"
+ROOT=Path("/var/lib/@@SERVICE_NAMESPACE@@-economics")
+CONFIG=Path("/etc/@@SERVICE_NAMESPACE@@/economics.json")
+PUBLIC=Path("/var/lib/@@SERVICE_NAMESPACE@@-economics/public/summary.json")
+BUCKET="solar-economics"
+ORG="solar-fortress"
+MEASUREMENT="panel_harvest_day"
+MAX_KWH=1000
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+class Table(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True);self.tables=[];self.table=None;self.row=None;self.cell=None
+    def handle_starttag(self,tag,attrs):
+        if tag=="table":self.table=[]
+        elif tag=="tr" and self.table is not None:self.row=[]
+        elif tag in ("td","th") and self.row is not None:self.cell=[]
+    def handle_data(self,data):
+        if self.cell is not None:self.cell.append(data)
+    def handle_endtag(self,tag):
+        if tag in ("td","th") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split()));self.cell=None
+        elif tag=="tr" and self.row is not None:
+            self.table.append(self.row);self.row=None
+        elif tag=="table" and self.table is not None:
+            self.tables.append(self.table);self.table=None
+def rates_from_html(raw):
+    parser=Table();parser.feed(raw.decode("utf-8"))
+    wanted=["date","base service","kwh charge","fca","dcra","total kwh charge"]
+    matches=[t for t in parser.tables if t and [v.lower() for v in t[0]]==wanted]
+    if len(matches)!=1:raise ValueError("Residential tariff table missing or ambiguous")
+    out={}
+    for row in matches[0][1:]:
+        if len(row)!=6:raise ValueError("Unexpected tariff row")
+        month=dt.datetime.strptime(row[0],"%B %Y").strftime("%Y-%m")
+        vals=[]
+        for s in row[1:]:
+            if not re.fullmatch(r"\$?-?\d+(?:\.\d{1,6})?",s):raise ValueError("Invalid tariff number")
+            vals.append(decimal.Decimal(s.lstrip("$")))
+        fee,base,fca,dcra,total=vals
+        if not 0<=fee<=200 or not 0<=base<=1 or not -1<=fca<=1 or not -1<=dcra<=1 or not decimal.Decimal("0.01")<=total<=decimal.Decimal("1.00") or abs(base+fca+dcra-total)>decimal.Decimal("0.00001"):raise ValueError("Tariff arithmetic or bounds failed")
+        value=dict(zip(("fixed_usd","base","fca","dcra","usd_per_kwh"),map(float,vals)))
+        if month in out and out[month]!=value:raise ValueError("Conflicting tariff")
+        out[month]=value
+    if not out:raise ValueError("Empty tariff")
+    return out
+def request(url,token=None,data=None,limit=16*1024*1024,timeout=30,content_type="application/json",method=None):
+    headers={"Accept":"application/json, text/csv, text/html","User-Agent":"SolarFortress/1.0"}
+    if "/api/v2/query" in url:headers["Accept"]="application/csv"
+    if token:headers["Authorization"]="Token "+token
+    if data is not None:headers["Content-Type"]=content_type
+    with opener.open(urllib.request.Request(url,data=data,headers=headers,method=method),timeout=timeout) as r:
+        raw=r.read(limit+1)
+    if len(raw)>limit:raise ValueError("Response exceeds bound")
+    return raw
+def atomic(path,obj,mode=0o600):
+    import tempfile
+    fd,tmp=tempfile.mkstemp(prefix=".economics-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            os.fchmod(f.fileno(),mode);json.dump(obj,f,allow_nan=False);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+        d=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(d)
+        finally:os.close(d)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+def read(path,default):
+    try:return json.loads(path.read_text())
+    except FileNotFoundError:return default
+def influx_path(path,params={}):return "http://127.0.0.1:8086"+path+("?" + urllib.parse.urlencode(params) if params else "")
+
+def find_bucket(api,org,name):
+    """List by organization, not name: OSS returns 404 for an absent named bucket."""
+    found=[]
+    for offset in range(0,10000,100):
+        path="/api/v2/buckets?"+urllib.parse.urlencode({"orgID":org,"limit":100,"offset":offset})
+        result=api(path)
+        buckets=result["buckets"]
+        if not isinstance(buckets,list):raise RuntimeError("Invalid bucket inventory")
+        for b in buckets:
+            if b.get("name")==name:
+                if b.get("orgID")!=org or not b.get("id"):raise RuntimeError("Unexpected bucket identity")
+                found.append(b)
+        if len(buckets)<100:break
+    else:raise RuntimeError("Bucket inventory exceeds safety bound")
+    if len(found)>1:raise RuntimeError("Ambiguous bucket")
+    return found[0] if found else None
+
+def rows(raw):
+    header=None
+    for r in csv.reader(io.StringIO(raw.decode())):
+        if not r or r[0].startswith("#"):continue
+        if "_time" in r:header=r;continue
+        if header and len(r)==len(header):yield dict(zip(header,r))
+def epoch(x):return dt.datetime.fromisoformat(x.replace("Z","+00:00")).timestamp()
+def iso(x):return dt.datetime.fromtimestamp(x,UTC).isoformat().replace("+00:00","Z")
+def number(x):
+    try:v=float(x);return v if math.isfinite(v) else None
+    except (ValueError,TypeError):return None
+def query(cfg,flux,token="read_token"):
+    return list(rows(request(influx_path("/api/v2/query",{"org":ORG}),cfg[token],json.dumps({"query":flux,"type":"flux"}).encode())))
+def write(cfg,lines):
+    if lines:request(influx_path("/api/v2/write",{"org":ORG,"bucket":BUCKET,"precision":"s"}),cfg["write_token"],("\n".join(lines)+"\n").encode(),content_type="text/plain")
+def line(measurement,fields,stamp,tags=""):
+    parts=[]
+    for k,v in fields.items():
+        if isinstance(v,str):parts.append(k+"="+json.dumps(v,ensure_ascii=True))
+        elif type(v) is bool:parts.append(k+"="+str(v).lower())
+        elif type(v) in (int,float) and math.isfinite(v):parts.append(k+"="+str(float(v)))
+        else:raise ValueError("Invalid line field")
+    return measurement+tags+" "+",".join(parts)+" "+str(int(stamp))
+def tariff_revision(rates):
+    return hashlib.sha256(json.dumps(rates,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+
+def applicable_rate(rates,month):
+    """Never use a future rate; an earlier published rate is provisional."""
+    if month in rates:return {**rates[month],"source_month":month,"provisional":False}
+    prior=max((m for m in rates if m<month),default=None)
+    return {**rates[prior],"source_month":prior,"provisional":True} if prior else None
+
+def refresh_rates(cfg,cache,now,force=False):
+    # Invoked by dedicated twice-daily timer, independently of analytics.
+    status=ROOT/"tariff-status.json"
+    atomic(status,{"attempted_at":now,"last_success_at":cache.get("checked_at"),"state":"checking"})
+    try:
+        raw=request(SOURCE,limit=3*1024*1024,timeout=20)
+        published=rates_from_html(raw)
+        merged={**cache.get("rates",{}),**published}
+        digest=hashlib.sha256(raw).hexdigest()
+        month=day_for(now).strftime("%Y-%m")
+        # An absent current month is normal publication delay, not a parse failure.
+        entries=[]
+        for m,rate in published.items():
+            entries.append(line("utility_rate_observed",{**rate,"source":SOURCE,"document_sha256":digest},now,",utility=brightridge,rate_class=RS122,month="+m))
+            # Deterministic identity: corrected published rates replace the effective-month row.
+            effective=midnight(dt.date.fromisoformat(m+"-01"))
+            entries.append(line("utility_rate_effective",{**rate,"source":SOURCE,"document_sha256":digest},effective,",utility=brightridge,rate_class=RS122,month="+m))
+        write(cfg,entries)
+        updated={"rates":merged,"checked_at":now,"source":SOURCE,"sha256":digest,"revision":tariff_revision(merged)}
+        atomic(ROOT/"tariffs.json",updated)
+        state="published" if month in merged else "awaiting-publication"
+        atomic(status,{"attempted_at":now,"last_success_at":now,"state":state,"effective_month":month,"latest_published_month":max(merged)})
+        return updated
+    except Exception as exc:
+        atomic(status,{"attempted_at":now,"last_success_at":cache.get("checked_at"),"state":"failed","error_type":type(exc).__name__})
+        raise
+
+def midnight(day):
+    return int(dt.datetime.combine(day,dt.time.min,TZ).timestamp())
+def day_for(t):
+    return dt.datetime.fromtimestamp(t,TZ).date()
+def harvest(cfg,day,now):
+    a=midnight(day);b=min(midnight(day+dt.timedelta(days=1)),now+1)
+    if b<=a:return None
+    flux=('from(bucket:"solar") |> range(start:'+iso(a)+',stop:'+iso(b)+')'
+          +' |> filter(fn:(r)=>r._measurement=="solar" and r.source=="venus" and r._field=="solar_today_yield") |> group() |> max()')
+    result=query(cfg,flux,"raw_token")
+    if not result:return None
+    if len(result)!=1:raise RuntimeError("Unexpected daily harvest series")
+    v=number(result[0].get("_value"))
+    if v is None or not 0<=v<=MAX_KWH:raise ValueError("Invalid daily panel harvest")
+    return v
+def history(cfg):
+    flux=('from(bucket:"'+BUCKET+'") |> range(start:0) |> filter(fn:(r)=>r._measurement=="'+MEASUREMENT+'" and r.site=="@@SITE_SLUG@@" and r._field=="pv_kwh") |> group() |> sort(columns:["_time"])')
+    result={}
+    for row in query(cfg,flux):
+        t=int(epoch(row["_time"]));v=number(row.get("_value"))
+        day=day_for(t)
+        if t!=midnight(day) or v is None or not 0<=v<=MAX_KWH:raise RuntimeError("Invalid retained harvest")
+        result[day]=max(result.get(day,0),v)
+    return result
+def amount(v,rate):
+    return float(decimal.Decimal(str(v))*decimal.Decimal(str(rate["usd_per_kwh"])))
+def totals(days,rates,start,end):
+    selected={d:v for d,v in days.items() if start<=d<=end}
+    priced={d:applicable_rate(rates,d.strftime("%Y-%m")) for d in selected}
+    missing=[d for d,r in priced.items() if r is None]
+    provisional=[d for d,r in priced.items() if r is not None and r["provisional"]]
+    return {"pv_kwh":round(sum(selected.values()),4) if selected else None,
+            "estimated_savings_usd":round(sum(amount(v,priced[d]) for d,v in selected.items()),6) if selected and not missing else None,
+            "recorded_days":len(selected),"unpriced_days":len(missing),"provisional_days":len(provisional),"start":str(start),"end":str(end)}
+
+# Energy accounting revision 1. All stored quantities are observed, not extrapolated.
+# DC measurement commissioning requires representative inverting and charging
+# data; keep candidate aggregates separate until that review is complete.
+ENERGY_MEASUREMENT="energy_boundary_hour"
+ENERGY_REVISION="signed-v1"
+ENERGY_COMMISSIONED=False
+GAP=10
+MIN_INPUT_W=50
+ENERGY_FIELDS=("grid_charging","ac_connected","ac_input_power","ac_output_power",
+               "battery_power","solar_power","mppt_dc_output_candidate",
+               "vebus_dc_power","vebus_system_dc_power","vebus_dc_vi_candidate",
+               "battery_system_dc_power","energy_candidate_read_seconds")
+LEDGER_KEYS=("noncharging_seconds","charging_seconds","grid_unknown_seconds",
+             "charging_unconfirmed_seconds","grid_residual_kwh","charging_battery_kwh",
+             "charging_battery_covered_seconds","charging_pv_seconds","charging_pv_unknown_seconds",
+             "dc_candidate_seconds","dc_low_input_seconds","dc_unknown_seconds",
+             "dc_source_kwh","dc_sink_kwh","dc_residual_kwh","sample_count","max_gap_seconds")
+def val(row,key):
+    return number(row.get(key))
+def grid_state(row):
+    flag=val(row,"grid_charging")
+    if flag==0:return "noncharging"
+    if flag!=1 or val(row,"ac_connected")!=1:return "unknown"
+    a,b=val(row,"ac_input_power"),val(row,"ac_output_power")
+    if a is None or b is None or min(a,b)<0:return "unknown"
+    return "charging"
+def dc_balance(row):
+    p,m,b,v,s,bs,elapsed=(val(row,k) for k in ("mppt_dc_output_candidate","vebus_dc_power","battery_power","vebus_dc_vi_candidate","vebus_system_dc_power","battery_system_dc_power","energy_candidate_read_seconds"))
+    if any(x is None for x in (p,m,b,v,s,bs,elapsed)) or p<0 or not 0<=elapsed<=0.8:return None
+    # These limits qualify candidate comparisons, not calibrated accuracy.
+    if abs(m-v)>max(10,0.1*max(abs(m),abs(v))) or abs(m-s)>max(10,0.1*max(abs(m),abs(s))) or abs(b-bs)>max(10,0.1*max(abs(b),abs(bs))):return None
+    ac=val(row,"ac_connected")
+    grid=val(row,"grid_charging")
+    if grid not in (0,1) or ac not in (0,1):return None
+    if ac==0 and (grid!=0 or m>10):return None
+    if grid==1 and (ac!=1 or m<0):return None
+    # Use direct signed DC power only as a candidate, corroborated by V*I.
+    incoming=p+max(m,0)+max(-b,0)
+    sinks=max(-m,0)+max(b,0)
+    return incoming,sinks
+def energy_integrate(points,start,end):
+    if end-start!=3600:raise ValueError("Expected closed UTC hour")
+    d={k:0.0 for k in LEDGER_KEYS}
+    d["sample_count"]=len(points)
+    previous=None
+    for t,row in points:
+        if not math.isfinite(t) or not start-GAP<=t<=end+GAP or (previous and t<=previous[0]):raise ValueError("Invalid sample time")
+        if previous:
+            p,old=previous
+            gap=t-p
+            left,right=max(p,start),min(t,end)
+            if right>left:
+                d["max_gap_seconds"]=max(d["max_gap_seconds"],gap)
+                if gap<=GAP:
+                    seconds=right-left
+                    def integrate(x,y):
+                        a=x+(y-x)*(left-p)/gap
+                        b=x+(y-x)*(right-p)/gap
+                        return (a+b)*seconds/7200000
+                    a,b=grid_state(old),grid_state(row)
+                    if a==b=="noncharging":
+                        d["noncharging_seconds"]+=seconds
+                    elif a==b=="charging":
+                        d["charging_seconds"]+=seconds
+                        d["grid_residual_kwh"]+=integrate(val(old,"ac_input_power")-val(old,"ac_output_power"),val(row,"ac_input_power")-val(row,"ac_output_power"))
+                        # A flag alone is not proof of positive charger output.
+                        dc1,dc2=val(old,"vebus_dc_power"),val(row,"vebus_dc_power")
+                        if dc1 is None or dc2 is None or min(dc1,dc2)<=0:
+                            d["charging_unconfirmed_seconds"]+=seconds
+                        x,y=val(old,"battery_power"),val(row,"battery_power")
+                        if x is not None and y is not None:
+                            d["charging_battery_kwh"]+=integrate(x,y)
+                            d["charging_battery_covered_seconds"]+=seconds
+                        x,y=val(old,"solar_power"),val(row,"solar_power")
+                        if x is None or y is None or min(x,y)<0:d["charging_pv_unknown_seconds"]+=seconds
+                        elif max(x,y)>0:d["charging_pv_seconds"]+=seconds
+                    x,y=dc_balance(old),dc_balance(row)
+                    if x is not None and y is not None:
+                        if max(x[0],y[0])<MIN_INPUT_W:d["dc_low_input_seconds"]+=seconds
+                        elif min(x[0],y[0])>=MIN_INPUT_W:
+                            d["dc_candidate_seconds"]+=seconds
+                            d["dc_source_kwh"]+=integrate(x[0],y[0])
+                            d["dc_sink_kwh"]+=integrate(x[1],y[1])
+        previous=(t,row)
+    d["grid_unknown_seconds"]=max(0,3600-d["noncharging_seconds"]-d["charging_seconds"])
+    d["dc_unknown_seconds"]=max(0,3600-d["dc_candidate_seconds"]-d["dc_low_input_seconds"])
+    d["dc_residual_kwh"]=d["dc_source_kwh"]-d["dc_sink_kwh"]
+    return d
+def energy_points(cfg,start):
+    clauses=" or ".join("r._field=="+json.dumps(k) for k in ENERGY_FIELDS)
+    flux=('from(bucket:"solar") |> range(start:'+iso(start-GAP)+',stop:'+iso(start+3600+GAP+1)+')'
+          +' |> filter(fn:(r)=>r._measurement=="solar" and r.source=="venus" and ('+clauses+'))'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value")'
+          +' |> sort(columns:["_time"]) |> limit(n:3623)')
+    rows_=query(cfg,flux,"raw_token")
+    if len(rows_)>=3623:raise RuntimeError("Unexpected sample count")
+    return [(epoch(r["_time"]),r) for r in rows_]
+def energy_history(cfg):
+    flux=('from(bucket:"'+BUCKET+'") |> range(start:0) |> filter(fn:(r)=>r._measurement=="'+ENERGY_MEASUREMENT+'" and r.site=="@@SITE_SLUG@@" and r.revision=="'+ENERGY_REVISION+'")'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value") |> sort(columns:["_time"])')
+    out={}
+    for r in query(cfg,flux):
+        t=int(epoch(r["_time"]))
+        fields={k:number(r.get(k)) for k in LEDGER_KEYS}
+        if t%3600 or any(v is None for v in fields.values()) or t in out:raise RuntimeError("Invalid stored energy hour")
+        out[t]=fields
+    return out
+def energy_period(hours,rates,start,end):
+    selected={t:r for t,r in hours.items() if start<=t<end}
+    totals_={k:sum(r[k] for r in selected.values()) for k in LEDGER_KEYS}
+    expected=max(0,end-start)
+    known=totals_["noncharging_seconds"]+totals_["charging_seconds"]
+    unknown=max(0,expected-known)
+    priced=0.0;missing_rates=0;negative=0;provisional_hours=0
+    for t,r in selected.items():
+        if r["charging_seconds"]<=0:continue
+        tariff=applicable_rate(rates,day_for(t).strftime("%Y-%m"))
+        rate=number(tariff.get("usd_per_kwh")) if tariff else None
+        if rate is None or rate<0:missing_rates+=1
+        elif r["grid_residual_kwh"]<0:negative+=1
+        else:
+            priced+=rate*r["grid_residual_kwh"]
+            if tariff["provisional"]:provisional_hours+=1
+    # Keep coverage and observed-only estimates distinct from full-period totals.
+    has_observation=known>0
+    cost=priced if has_observation and not missing_rates and not negative else None
+    complete=expected>0 and unknown<0.001 and not missing_rates and not negative and not provisional_hours and totals_["charging_unconfirmed_seconds"]<0.001
+    input_kwh=totals_["dc_source_kwh"]
+    candidate=100*totals_["dc_sink_kwh"]/input_kwh if input_kwh>0 and totals_["dc_candidate_seconds"]>=60 else None
+    dc_known=totals_["dc_candidate_seconds"]+totals_["dc_low_input_seconds"]
+    efficiency=candidate if ENERGY_COMMISSIONED and expected>0 and dc_known>=0.95*expected else None
+    return {"start":start,"end":end,"expected_seconds":expected,
+            "recorded_hours":len(selected),"grid_observed_seconds":known,"grid_unknown_seconds":unknown,
+            "grid_charging_seconds":totals_["charging_seconds"],
+            "grid_charging_unconfirmed_seconds":totals_["charging_unconfirmed_seconds"],
+            "grid_charging_observed_kwh":totals_["grid_residual_kwh"] if has_observation else None,
+            "grid_charging_observed_usd":cost,"grid_charging_total_usd":cost if complete else None,
+            "grid_cost_complete":complete,"grid_unpriced_hours":missing_rates,"grid_negative_hours":negative,"grid_provisional_hours":provisional_hours,
+            "charging_battery_kwh":totals_["charging_battery_kwh"],
+            "charging_battery_covered_seconds":totals_["charging_battery_covered_seconds"],
+            "charging_pv_seconds":totals_["charging_pv_seconds"],"charging_pv_unknown_seconds":totals_["charging_pv_unknown_seconds"],
+            "dc_qualified_seconds":totals_["dc_candidate_seconds"],"dc_low_input_seconds":totals_["dc_low_input_seconds"],
+            "dc_unknown_seconds":max(0,expected-dc_known),"dc_source_kwh":input_kwh,
+            "dc_sink_kwh":totals_["dc_sink_kwh"],"dc_residual_kwh":totals_["dc_residual_kwh"],
+            "candidate_efficiency_percent":candidate,"system_efficiency_percent":efficiency}
+def energy_update(cfg,rates,now):
+    end=(now-900)//3600*3600
+    earliest=(now-29*86400+3599)//3600*3600
+    hours=energy_history(cfg)
+    todo=[]
+    # Revisit the latest settled hour for late arrivals; never rewrite
+    # expired raw hours with zero-valued data.
+    if end-3600>=earliest:todo.append(end-3600)
+    # Fill recent days first, at most two older closed hours each run.
+    for t in range(end-7200,earliest-1,-3600):
+        if t not in hours:
+            todo.append(t)
+            if len(todo)>=3:break
+    for t in todo:
+        d=energy_integrate(energy_points(cfg,t),t,t+3600)
+        old=hours.get(t)
+        if old is not None and (d["sample_count"]<old["sample_count"] or d["grid_unknown_seconds"]>old["grid_unknown_seconds"]+0.001 or d["dc_unknown_seconds"]>old["dc_unknown_seconds"]+0.001):
+            continue
+        write(cfg,[line(ENERGY_MEASUREMENT,d,t,",site=@@SITE_SLUG@@,revision="+ENERGY_REVISION)])
+        hours[t]=d
+    # Confirm actual persisted data, rather than returning only in-memory writes.
+    stored=energy_history(cfg)
+    if any(t not in stored for t in todo):raise RuntimeError("Energy ledger readback missing")
+    day=day_for(now)
+    first=min(stored,default=end)
+    starts={"daily":midnight(day),"weekly":midnight(day-dt.timedelta(days=day.weekday())),
+            "monthly":midnight(day.replace(day=1)),"all_time":first}
+    periods={k:energy_period(stored,rates,min(v,end),end) for k,v in starts.items()}
+    for name,v in periods.items():
+        fields={k:x for k,x in v.items() if type(x) in (int,float,bool)}
+        fields["measurement_commissioned"]=ENERGY_COMMISSIONED
+        fields["candidate_efficiency_available"]=v["candidate_efficiency_percent"] is not None
+        fields["system_efficiency_available"]=v["system_efficiency_percent"] is not None
+        write(cfg,[line("energy_boundary_summary",fields,now,",site=@@SITE_SLUG@@,period="+name+",revision="+ENERGY_REVISION)])
+    return {"generated_at":now,"settled_through":end,"revision":ENERGY_REVISION,
+            "measurement_commissioned":ENERGY_COMMISSIONED,"first_recorded_hour":first,"periods":periods}
+def energy_self_test():
+    def row(flag=0,ac=1,a=100,b=100,mppt=1000,m=-400,bat=600):
+        return dict(grid_charging=flag,ac_connected=ac,ac_input_power=a,ac_output_power=b,
+                    battery_power=bat,solar_power=mppt,mppt_dc_output_candidate=mppt,
+                    vebus_dc_power=m,vebus_system_dc_power=m,vebus_dc_vi_candidate=m,
+                    battery_system_dc_power=bat,energy_candidate_read_seconds=0.01)
+    rows=[(t,row()) for t in range(0,3601,10)]
+    d=energy_integrate(rows,0,3600)
+    assert d["noncharging_seconds"]==3600 and d["grid_unknown_seconds"]==0
+    assert abs(d["dc_source_kwh"]-1)<1e-9 and abs(d["dc_sink_kwh"]-1)<1e-9
+    p=energy_period({0:d},{},0,3600)
+    assert abs(p["candidate_efficiency_percent"]-100)<1e-8 and p["system_efficiency_percent"] is None and p["grid_charging_total_usd"]==0
+    d=energy_integrate([(t,row(bat=550)) for t in range(0,3601,10)],0,3600)
+    assert abs(d["dc_sink_kwh"]-0.95)<1e-9
+    d=energy_integrate([(t,row(bat=650)) for t in range(0,3601,10)],0,3600)
+    assert abs(energy_period({0:d},{},0,3600)["candidate_efficiency_percent"]-105)<1e-8
+    d=energy_integrate([(t,row(flag=1,a=700,b=100,mppt=0,m=500,bat=480)) for t in range(0,3601,10)],0,3600)
+    p=energy_period({0:d},{day_for(0).strftime("%Y-%m"):{"usd_per_kwh":0.1}},0,3600)
+    assert abs(d["grid_residual_kwh"]-0.6)<1e-9 and abs(p["grid_charging_total_usd"]-0.06)<1e-9
+    d=energy_integrate([(0,row()),(11,row())],0,3600)
+    assert d["grid_unknown_seconds"]==3600 and energy_period({0:d},{},0,3600)["grid_charging_total_usd"] is None
+    bad=row();bad["vebus_dc_vi_candidate"]=-999
+    assert dc_balance(bad) is None
+    idle=row(mppt=0,m=-2,bat=-6.5)
+    d=energy_integrate([(0,idle),(10,idle)],0,3600)
+    assert d["dc_low_input_seconds"]==10 and d["dc_source_kwh"]==0
+    d=energy_integrate([(0,row(flag=1,a=90,b=100,m=500)),(10,row(flag=1,a=110,b=100,m=500))],0,3600)
+    assert abs(d["grid_residual_kwh"])<1e-12
+    print("PASS: closed-hour signed energy, tariff, gaps, low input, commissioning gate and over-100% candidate",flush=True)
+
+
+# Solar efficiency is a separate boundary/revision. Retain the previous
+# DC ledger and grid charging cost unchanged, including historical records.
+SOLAR_REV="pv-ac-battery-v1"
+SOLAR_MEASUREMENT="solar_useful_energy_hour"
+SOLAR_KEYS=("pv_observed_seconds","qualified_seconds","low_pv_seconds","excluded_seconds",
+            "pv_observed_kwh","pv_qualified_kwh","useful_kwh","excluded_pv_kwh","low_pv_kwh","sample_count")
+ARRAYS=("@@MPPT_1@@","@@MPPT_2@@","@@MPPT_3@@","@@MPPT_4@@")
+SOLAR_MIN_W=50.0
+def pv_sum(row):
+    values=[number(row.get(k)) for k in ARRAYS]
+    if any(v is None or v<0 for v in values):return None
+    return sum(values)
+def useful(row):
+    # Net AC contribution plus signed battery terminal power. Never credit
+    # grid import or battery discharge as harvested solar energy.
+    flag,ac,inp,out,bat=(number(row.get(k)) for k in ("grid_charging","ac_connected","ac_input_power","ac_output_power","battery_power"))
+    if flag!=0 or ac not in (0,1) or any(v is None for v in (inp,out,bat)) or min(inp,out)<0:return None
+    if ac==0 and inp!=0:return None
+    return out-inp+bat
+def solar_integrate(points,start,end):
+    if end-start!=3600:raise ValueError("Expected closed UTC hour")
+    d={k:0.0 for k in SOLAR_KEYS};d["sample_count"]=len(points)
+    prev=None
+    for t,row in points:
+        if not math.isfinite(t) or not start-GAP<=t<=end+GAP or (prev and t<=prev[0]):raise ValueError("Invalid solar sample time")
+        if prev:
+            p,old=prev;gap=t-p;left=max(start,p);right=min(end,t)
+            if right>left and gap<=GAP:
+                sec=right-left
+                def integral(x,y):
+                    a=x+(y-x)*(left-p)/gap;b=x+(y-x)*(right-p)/gap
+                    return (a+b)*sec/7200000
+                a,b=pv_sum(old),pv_sum(row)
+                if a is not None and b is not None:
+                    pv=integral(a,b)
+                    d["pv_observed_seconds"]+=sec;d["pv_observed_kwh"]+=pv
+                    if max(a,b)<SOLAR_MIN_W:
+                        d["low_pv_seconds"]+=sec;d["low_pv_kwh"]+=pv
+                    else:
+                        x,y=useful(old),useful(row)
+                        if min(a,b)>=SOLAR_MIN_W and x is not None and y is not None and number(old.get("ac_connected"))==number(row.get("ac_connected")):
+                            d["qualified_seconds"]+=sec;d["pv_qualified_kwh"]+=pv
+                            d["useful_kwh"]+=integral(x,y)
+                        else:
+                            d["excluded_seconds"]+=sec;d["excluded_pv_kwh"]+=pv
+        prev=(t,row)
+    return d
+def solar_points(cfg,start):
+    base='from(bucket:"solar") |> range(start:'+iso(start-GAP)+',stop:'+iso(start+3600+GAP+1)+')'
+    flux=(base+' |> filter(fn:(r)=>r.source=="venus" and r._measurement=="solar_mppt" and r._field=="power" and (r.instance=="@@MPPT_1@@" or r.instance=="@@MPPT_2@@" or r.instance=="@@MPPT_3@@" or r.instance=="@@MPPT_4@@"))'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["instance"],valueColumn:"_value") |> sort(columns:["_time"]) |> limit(n:3623)')
+    mppt=query(cfg,flux,"raw_token")
+    flux=(base+' |> filter(fn:(r)=>r.source=="venus" and r._measurement=="solar" and (r._field=="grid_charging" or r._field=="ac_connected" or r._field=="ac_input_power" or r._field=="ac_output_power" or r._field=="battery_power"))'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value") |> sort(columns:["_time"]) |> limit(n:3623)')
+    system=query(cfg,flux,"raw_token")
+    if len(mppt)>=3623 or len(system)>=3623:raise RuntimeError("Unexpected solar sample count")
+    def index(rows):
+        result={}
+        for r in rows:
+            t=epoch(r["_time"])
+            if t in result:raise RuntimeError("Duplicate timestamp")
+            result[t]=r
+        return result
+    p,s=index(mppt),index(system)
+    # Union, not nearest-neighbour: missing or misaligned samples remain missing.
+    return [(t,{**p.get(t,{}),**s.get(t,{})}) for t in sorted(p.keys()|s.keys())]
+def solar_history(cfg):
+    flux=('from(bucket:"'+BUCKET+'") |> range(start:0) |> filter(fn:(r)=>r._measurement=="'+SOLAR_MEASUREMENT+'" and r.site=="@@SITE_SLUG@@" and r.revision=="'+SOLAR_REV+'")'
+          +' |> group() |> pivot(rowKey:["_time"],columnKey:["_field"],valueColumn:"_value") |> sort(columns:["_time"])')
+    out={}
+    for r in query(cfg,flux):
+        t=int(epoch(r["_time"]));fields={k:number(r.get(k)) for k in SOLAR_KEYS}
+        if t%3600 or t in out or any(v is None for v in fields.values()):raise RuntimeError("Invalid solar hour")
+        out[t]=fields
+    return out
+def solar_period(hours,start,end):
+    selected=[r for t,r in hours.items() if start<=t<end]
+    d={k:sum(r[k] for r in selected) for k in SOLAR_KEYS}
+    expected=max(0,end-start);known=d["pv_observed_seconds"];pv=d["pv_qualified_kwh"]
+    ratio=100*d["useful_kwh"]/pv if pv>=0.01 and d["qualified_seconds"]>=60 else None
+    return {"start":start,"end":end,"expected_seconds":expected,"recorded_hours":len(selected),
+            "pv_observed_seconds":known,"unknown_seconds":max(0,expected-known),
+            "qualified_seconds":d["qualified_seconds"],"excluded_seconds":d["excluded_seconds"],
+            "low_pv_seconds":d["low_pv_seconds"],"pv_observed_kwh":d["pv_observed_kwh"] if known>0 else None,
+            "pv_qualified_kwh":pv if d["qualified_seconds"]>0 else None,
+            "useful_kwh":d["useful_kwh"] if d["qualified_seconds"]>0 else None,
+            "unaccounted_kwh":pv-d["useful_kwh"] if d["qualified_seconds"]>0 else None,
+            "excluded_pv_kwh":d["excluded_pv_kwh"],"low_pv_kwh":d["low_pv_kwh"],
+            "system_efficiency_percent":ratio,
+            "partial":expected<=0 or known<expected-0.001 or d["excluded_pv_kwh"]>0.000001 or d["low_pv_kwh"]>0.000001}
+def solar_update(cfg,now):
+    end=(now-900)//3600*3600;earliest=(now-29*86400+3599)//3600*3600
+    hours=solar_history(cfg);todo=[end-3600]
+    # Seed the ledger with a settled local-noon hour before filling older
+    # history, so an evening deployment need not wait through night hours.
+    # Limit extra queries to two hours per existing five-minute invocation.
+    today=day_for(now)
+    noon=int(dt.datetime.combine(today,dt.time(12),TZ).timestamp())
+    if noon>=end:noon=int(dt.datetime.combine(today-dt.timedelta(days=1),dt.time(12),TZ).timestamp())
+    if earliest<=noon<end and noon not in hours and noon not in todo:
+        todo.append(noon)
+    else:
+        for t in range(end-7200,earliest-1,-3600):
+            if t not in hours:
+                todo.append(t);break
+    for t in todo:
+        d=solar_integrate(solar_points(cfg,t),t,t+3600);old=hours.get(t)
+        if old is not None and (d["pv_observed_seconds"]+0.001<old["pv_observed_seconds"] or d["qualified_seconds"]+0.001<old["qualified_seconds"]):continue
+        write(cfg,[line(SOLAR_MEASUREMENT,d,t,",site=@@SITE_SLUG@@,revision="+SOLAR_REV)])
+        hours[t]=d
+    stored=solar_history(cfg)
+    if any(t not in stored for t in todo):raise RuntimeError("Solar hour readback missing")
+    for t in todo:
+        if any(abs(stored[t][k]-hours[t][k])>1e-8 for k in SOLAR_KEYS):raise RuntimeError("Solar hour readback mismatch")
+    day=day_for(now);first=min(stored,default=end)
+    starts={"daily":midnight(day),"weekly":midnight(day-dt.timedelta(days=day.weekday())),"monthly":midnight(day.replace(day=1)),"all_time":first}
+    periods={k:solar_period(stored,min(v,end),end) for k,v in starts.items()}
+    return {"generated_at":now,"settled_through":end,"revision":SOLAR_REV,"first_recorded_hour":first,"periods":periods}
+def solar_self_test():
+    def row(pv=1000,inp=0,out=400,bat=550,ac=0,flag=0):
+        return {**{k:pv/4 for k in ARRAYS},"ac_input_power":inp,"ac_output_power":out,"battery_power":bat,"ac_connected":ac,"grid_charging":flag}
+    def hour(r):
+        return solar_integrate([(t,r) for t in range(0,3601,10)],0,3600)
+    def ratio(r):return solar_period({0:hour(r)},0,3600)["system_efficiency_percent"]
+    assert abs(ratio(row())-95)<1e-8
+    assert abs(ratio(row(inp=600,out=1000,ac=1))-95)<1e-8
+    assert abs(ratio(row(out=1150,bat=-200))-95)<1e-8
+    assert abs(ratio(row(bat=650))-105)<1e-8
+    assert ratio(row(pv=0)) is None
+    assert ratio(row(flag=1,ac=1,inp=1000)) is None
+    assert ratio(row(inp=100,ac=0)) is None
+    r=row();del r["@@MPPT_4@@"];assert ratio(r) is None
+    r=row();del r["battery_power"];assert ratio(r) is None
+    d=solar_integrate([(0,row()),(11,row())],0,3600)
+    assert d["pv_observed_seconds"]==0
+    a=hour(row());b=hour(row(pv=2000,out=900,bat=900))
+    p=solar_period({0:a,3600:b},0,7200)
+    assert abs(p["system_efficiency_percent"]-100*2.75/3)<1e-8
+    assert solar_period({0:a},0,7200)["partial"]
+    print("PASS: PV-to-useful-energy ratio, grid/battery subtraction, mixed charging exclusion, missing arrays, weighted integration",flush=True)
+
+def main():
+    import fcntl
+    cfg=read(CONFIG,None)
+    if not cfg:raise RuntimeError("Economics credentials not provisioned")
+    with (ROOT/"worker.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        run(cfg)
+def run(cfg):
+    now=int(time.time());today=day_for(now);cache=read(ROOT/"tariffs.json",{})
+    if "--tariffs-only" in sys.argv:
+        updated=refresh_rates(cfg,cache,now,force=True);print("PASS: BrightRidge published rates refreshed; latest="+max(updated["rates"]));return
+    checkpoint=read(ROOT/"checkpoint.json",{})
+    # No external HTTP request in this worker. Tariff timer owns retrieval.
+    days=history(cfg)
+    start=today-dt.timedelta(days=29)
+    if checkpoint.get("last_date"):
+        start=max(start,min(today-dt.timedelta(days=1),dt.date.fromisoformat(checkpoint["last_date"])))
+    if "--backfill" in sys.argv:start=today-dt.timedelta(days=29)
+    changed=set()
+    for i in range((today-start).days+1):
+        day=start+dt.timedelta(days=i)
+        value=harvest(cfg,day,now)
+        if value is not None and (day not in days or value>days[day]):
+            days[day]=value;changed.add(day)
+    rates=cache.get("rates",{})
+    # Reprice all retained days after a tariff revision. Never lose recorded
+    # energy when raw telemetry expires or a daily counter temporarily resets.
+    revision="provisional-v1:"+tariff_revision(rates)
+    if checkpoint.get("tariff_sha256")!=revision:changed.update(days)
+    for day in sorted(changed):
+        value=days[day];rate=applicable_rate(rates,day.strftime("%Y-%m"))
+        fields={"pv_kwh":value,"priced":bool(rate),"tariff_provisional":bool(rate and rate["provisional"])}
+        if rate:fields.update(estimated_savings_usd=amount(value,rate),usd_per_kwh=rate["usd_per_kwh"],tariff_source_month=rate["source_month"])
+        write(cfg,[line(MEASUREMENT,fields,midnight(day),",site=@@SITE_SLUG@@")])
+    if not days:raise RuntimeError("No recorded panel harvest yet")
+    first=min(days)
+    starts={"daily":today,"weekly":today-dt.timedelta(days=today.weekday()),"monthly":today.replace(day=1),"all_time":first}
+    periods={k:totals(days,rates,d,today) for k,d in starts.items()}
+    points=[]
+    for name,v in periods.items():
+        fields={k:x for k,x in v.items() if type(x) in (float,int)}
+        fields["priced"]=v["estimated_savings_usd"] is not None
+        points.append(line("panel_harvest_summary",fields,now,",site=@@SITE_SLUG@@,period="+name))
+    write(cfg,points)
+    current_month=today.strftime("%Y-%m")
+    current_rate=applicable_rate(rates,current_month)
+    tariff_status=read(ROOT/"tariff-status.json",{})
+    public={"generated_at":now,"timezone":"America/New_York","rate":current_rate,
+            "rate_month":current_rate["source_month"] if current_rate else current_month,
+            "rate_effective_month":current_month,"rate_provisional":bool(current_rate and current_rate["provisional"]),
+            "tariff_checked_at":cache.get("checked_at"),"tariff_status":tariff_status,
+            "source":SOURCE,"first_recorded_day":str(first),"periods":periods}
+    # Preserve existing solar harvest availability if a new ledger query fails.
+    try:
+        public["energy_accounting"]=energy_update(cfg,rates,now)
+    except Exception as exc:
+        print("WARN: energy ledger "+type(exc).__name__+": "+str(exc)[:200],flush=True)
+        previous=read(PUBLIC,{}).get("energy_accounting")
+        if previous:
+            public["energy_accounting"]={**previous,"stale":True}
+        else:public["energy_accounting"]={"generated_at":now,"unavailable":True}
+    try:
+        public["solar_efficiency"]=solar_update(cfg,now)
+    except Exception as exc:
+        print("WARN: solar efficiency "+type(exc).__name__+": "+str(exc)[:200],flush=True)
+        previous=read(PUBLIC,{}).get("solar_efficiency")
+        public["solar_efficiency"]={**previous,"stale":True} if previous else {"generated_at":now,"unavailable":True}
+    atomic(PUBLIC,public,0o644)
+    atomic(ROOT/"checkpoint.json",{"last_date":str(today),"tariff_sha256":revision})
+    print("PASS: retained panel harvest, daily/weekly/monthly/all-time value updated; "+str(len(days))+" recorded days")
+if __name__=="__main__":
+    try:
+        if sys.argv[1:]==["--self-test"]:
+            energy_self_test()
+            solar_self_test()
+        else:main()
+    except Exception as exc:
+        print("STOP: panel accounting "+type(exc).__name__,file=sys.stderr);sys.exit(1)

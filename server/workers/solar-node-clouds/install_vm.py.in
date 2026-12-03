@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Bounded NOAA imagery cache; no database writes or controller changes."""
+import argparse,ast,base64,datetime as dt,hashlib,html,json,os,re,socket,stat,subprocess,tempfile,time,types
+from pathlib import Path
+from urllib.parse import urlsplit,urlencode
+import xml.etree.ElementTree as ET,math
+from urllib.request import build_opener,ProxyHandler,Request,HTTPRedirectHandler
+from urllib.error import HTTPError
+UNIT="@@SERVICE_NAMESPACE@@-clouds"
+ACCOUNT="solar-clouds"
+LIB=Path("/usr/local/libexec")/UNIT
+CACHE=Path("/var/lib")/UNIT/"latest.json"
+SERVER=Path("/opt/@@SERVICE_NAMESPACE@@-studio/server.py")
+OUTLOOK=Path("/usr/local/libexec/@@SERVICE_NAMESPACE@@-outlook/install_vm.py")
+OUTLOOK_BLOB="6f2b28ee1c41d71ac26b881afd9edc8dc0fa7f40"
+BASE=SERVER.with_name("server.py.before-solar-outlook-f41184391fc10378")
+WMS="https://nowcoast.noaa.gov/geoserver/observations/satellite/ows"
+LAYER="goes_longwave_imagery"
+CENTER=(@@MAP_LONGITUDE@@,@@MAP_LATITUDE@@)
+BBOX=(CENTER[0]-4,CENTER[1]-2.4,CENTER[0]+4,CENTER[1]+2.4)
+MAX_IMAGE=180*1024
+MAX_CACHE=1100*1024
+MAX_AGE=7200
+WIDTH,HEIGHT=640,480
+SERVICE="""[Unit]
+Description=Solar Fortress NOAA cloud imagery cache
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=solar-clouds
+Group=solar-clouds
+ExecStart=/usr/bin/python3 /usr/local/libexec/@@SERVICE_NAMESPACE@@-clouds/install_vm.py collect
+ReadWritePaths=/var/lib/@@SERVICE_NAMESPACE@@-clouds
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=150
+MemoryMax=128M
+UMask=0022
+"""
+TIMER="""[Unit]
+Description=Refresh NOAA imagery every five minutes
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+AccuracySec=15s
+[Install]
+WantedBy=timers.target
+"""
+HOOK='''            # SF_CLOUD_IMAGERY_V1: only cached, bounded JSON on existing read-only route.
+            if urllib.parse.urlsplit(self.path).path=="/api/panel-harvest" and isinstance(obj,dict):
+                obj=dict(obj)
+                obj["cloud_imagery"]=None
+                try:
+                    with Path("/var/lib/@@SERVICE_NAMESPACE@@-clouds/latest.json").open("rb") as f:
+                        raw=f.read(1126401)
+                    if len(raw)>1126400:raise ValueError("Oversize imagery")
+                    clouds=json.loads(raw)
+                    if clouds.get("revision")!="noaa-regional-ir-v1":raise ValueError("Unknown imagery")
+                    now=time.time()
+                    clouds["frames"]=[x for x in clouds["frames"] if 0<=now-x["epoch"]<=7200]
+                    if clouds["frames"] and len(json.dumps(obj).encode())+len(raw)<3500000:obj["cloud_imagery"]=clouds
+                except (OSError,ValueError,KeyError,TypeError):pass
+'''
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+OPENER=build_opener(ProxyHandler({}),NoRedirect())
+def sha(b):return hashlib.sha256(b).hexdigest()
+def blob(b):return hashlib.sha1(("blob %d\0"%len(b)).encode()+b).hexdigest()
+def read(p):
+    if p.is_symlink() or not p.is_file() or p.stat().st_uid!=0:raise RuntimeError("Unexpected root file "+str(p))
+    return p.read_bytes()
+def cmd(*a):subprocess.run(a,check=True,timeout=180)
+def atomic(p,b,mode=0o644,reference=False):
+    fd,tmp=tempfile.mkstemp(prefix=".clouds-",dir=p.parent)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            os.fchmod(f.fileno(),mode);f.write(b);f.flush();os.fsync(f.fileno())
+        if reference:cmd("chcon","--reference="+str(p),tmp)
+        os.replace(tmp,p)
+        d=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(d)
+        finally:os.close(d)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+def request(url,limit,kind,timeout=12):
+    with OPENER.open(Request(url,headers={"User-Agent":"Solar-Fortress/1.0 (NOAA imagery viewer)","Accept":kind}),timeout=timeout) as r:
+        if r.status!=200 or (kind=="image/jpeg" and r.headers.get_content_type()!=kind):raise RuntimeError("Unexpected NOAA response")
+        raw=r.read(limit+1)
+        if len(raw)>limit:raise RuntimeError("NOAA response exceeded limit")
+        return raw
+def url(**p):return WMS+"?"+urlencode(p)
+def epoch(s):
+    d=dt.datetime.fromisoformat(s.strip().replace("Z","+00:00"))
+    if d.tzinfo is None:raise ValueError("Missing timezone")
+    return int(d.timestamp())
+def times(raw,now):
+    if b"<!ENTITY" in raw.upper():raise RuntimeError("Unexpected XML entity")
+    root=ET.fromstring(raw)
+    for n in root.iter():n.tag=n.tag.rsplit("}",1)[-1]
+    found=[n for n in root.iter("Layer") if (n.findtext("Name") or "").split(":")[-1]==LAYER]
+    if len(found)!=1:raise RuntimeError("NOAA layer unavailable")
+    name=found[0].findtext("Name")
+    dims=[x for x in found[0] if x.tag in ("Dimension","Extent") and x.get("name","").lower()=="time" and (x.text or "").strip()]
+    if not dims:raise RuntimeError("NOAA time dimension unavailable")
+    available=set()
+    for item in dims[-1].text.split(","):
+        parts=item.strip().split("/")
+        try:
+            if len(parts)==1:available.add(epoch(parts[0]))
+            elif len(parts)==3:
+                a,b=map(epoch,parts[:2])
+                m=re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?",parts[2])
+                if not m:continue
+                h,mi,sec=(int(x or 0) for x in m.groups())
+                step=h*3600+mi*60+sec
+                if not 60<=step<=3600 or b<a:continue
+                lo=max(a,now-MAX_AGE)
+                first=a+max(0,math.ceil((lo-a)/step))*step
+                available.update(range(first,min(b,int(now))+1,step))
+        except (ValueError,OverflowError):continue
+    fresh=sorted(x for x in available if 0<=now-x<=MAX_AGE)
+    if not fresh or now-fresh[-1]>2700:raise RuntimeError("No recent NOAA scan")
+    # Select real advertised scans at least 9 minutes apart, newest first.
+    chosen=[]
+    for t in reversed(fresh):
+        if not chosen or chosen[-1]-t>=540:chosen.append(t)
+        if len(chosen)==6:break
+    return name,sorted(chosen)
+def jpeg(raw):
+    if not 1024<=len(raw)<=MAX_IMAGE or raw[:2]!=b"\xff\xd8" or raw[-2:]!=b"\xff\xd9":raise RuntimeError("Invalid JPEG")
+    i=2
+    while i<len(raw)-4:
+        if raw[i]!=255:break
+        while i<len(raw) and raw[i]==255:i+=1
+        if i>=len(raw):break
+        mark=raw[i];i+=1
+        if mark in (0xd9,0xda):break
+        if i+2>len(raw):break
+        n=int.from_bytes(raw[i:i+2],"big")
+        if n<2 or i+n>len(raw):break
+        if mark in (0xc0,0xc1,0xc2):
+            if n<8 or int.from_bytes(raw[i+3:i+5],"big")!=HEIGHT or int.from_bytes(raw[i+5:i+7],"big")!=WIDTH:raise RuntimeError("Unexpected dimensions")
+            return
+        i+=n
+    raise RuntimeError("JPEG dimensions missing")
+def capture(name,t):
+    stamp=dt.datetime.fromtimestamp(t,dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    u=url(service="WMS",version="1.1.1",request="GetMap",layers=name,styles="",srs="EPSG:4326",bbox=",".join(map(str,BBOX)),width=WIDTH,height=HEIGHT,format="image/jpeg",transparent="false",time=stamp)
+    raw=request(u,MAX_IMAGE,"image/jpeg");jpeg(raw)
+    return {"epoch":t,"jpeg":base64.b64encode(raw).decode("ascii")}
+def fresh(f,now):
+    return isinstance(f,dict) and type(f.get("epoch")) is int and 0<=now-f["epoch"]<=MAX_AGE and isinstance(f.get("jpeg"),str) and len(f["jpeg"])<=((MAX_IMAGE+2)//3)*4
+def pack(frames,now):
+    frames=sorted({x["epoch"]:x for x in frames if fresh(x,now)}.values(),key=lambda x:x["epoch"])[-6:]
+    while frames:
+        raw=json.dumps({"revision":"noaa-regional-ir-v1","center":CENTER,"bbox":BBOX,"frames":frames},separators=(",",":")).encode()
+        if len(raw)<=MAX_CACHE:return raw
+        frames.pop(0)
+    raise RuntimeError("No bounded fresh imagery")
+def collect():
+    now=time.time()
+    old={}
+    try:
+        with CACHE.open("rb") as f:raw=f.read(MAX_CACHE+1)
+        if len(raw)<=MAX_CACHE:old=json.loads(raw)
+    except (OSError,ValueError):pass
+    frames={x["epoch"]:x for x in old.get("frames",[]) if fresh(x,now) and old.get("revision")=="noaa-regional-ir-v1"}
+    name,selected=times(request(url(service="WMS",version="1.1.1",request="GetCapabilities"),4*1024*1024,"application/xml"),now)
+    for t in reversed(selected):
+        if t not in frames:
+            try:frames[t]=capture(name,t)
+            except (OSError,ValueError,RuntimeError) as e:
+                print("Frame unavailable:",t,type(e).__name__,str(e)[:150],flush=True)
+    if selected[-1] not in frames:raise RuntimeError("Latest NOAA frame unavailable")
+    payload=pack([frames[t] for t in selected if t in frames],time.time())
+    atomic(CACHE,payload)
+    d=json.loads(payload)
+    print("PASS: regional infrared frames=%d latest UTC=%s bytes=%d"%(len(d["frames"]),dt.datetime.fromtimestamp(d["frames"][-1]["epoch"],dt.timezone.utc).isoformat(),len(payload)),flush=True)
+def transform(data):
+    if b"SF_CLOUD_IMAGERY_V1" in data or b"SF_SOLAR_OUTLOOK_V1" not in data:raise RuntimeError("Unexpected server source")
+    text=data.decode();nodes=[n for n in ast.walk(ast.parse(text)) if isinstance(n,ast.FunctionDef) and n.name=="reply"]
+    if len(nodes)!=1 or nodes[0].col_offset!=8:raise RuntimeError("Unexpected reply")
+    # Insert after existing outlook hook so its data is included in size check.
+    lines=text.splitlines(keepends=True)
+    n=nodes[0]
+    if len(n.body)<2 or not isinstance(n.body[0],ast.If):raise RuntimeError("Unexpected outlook hook")
+    i=n.body[1].lineno-1
+    new="".join(lines[:i])+HOOK+"".join(lines[i:]);compile(new,str(SERVER),"exec")
+    return new.encode()
+def self_test():
+    now=dt.datetime(2026,11,27,1,0,tzinfo=dt.timezone.utc).timestamp()
+    fixture=b'<WMT_MS_Capabilities><Layer><Layer><Name>goes_longwave_imagery</Name><Extent name="time">2026-11-27T00:00:00Z/2026-11-27T01:00:00Z/PT5M</Extent></Layer></Layer></WMT_MS_Capabilities>'
+    name,selected=times(fixture,now)
+    assert name==LAYER and len(selected)==6 and selected[-1]==now and selected[-1]-selected[-2]==600
+    f={"epoch":int(now),"jpeg":"abcd"}
+    assert len(json.loads(pack([f,f],now))["frames"])==1
+    assert abs((BBOX[0]+BBOX[2])/2-CENTER[0])<1e-9 and abs((BBOX[1]+BBOX[3])/2-CENTER[1])<1e-9
+    fixture=b'def handler():\n    class H:\n        def reply(self,status,obj):\n            # SF_SOLAR_OUTLOOK_V1\n            if True:pass\n            return obj\n'
+    assert transform(fixture).count(b"SF_CLOUD_IMAGERY_V1")==1
+    print("PASS: advertised scan timing, exact ZIP center, bounded cache, isolated response hook",flush=True)
+def provision():
+    import pwd,grp
+    try:a=pwd.getpwnam(ACCOUNT)
+    except KeyError:
+        cmd("useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/sbin/nologin",ACCOUNT);a=pwd.getpwnam(ACCOUNT)
+    if not 0<a.pw_uid<1000 or a.pw_gid!=grp.getgrnam(ACCOUNT).gr_gid or a.pw_dir!="/nonexistent" or a.pw_shell!="/sbin/nologin":raise RuntimeError("Unexpected account")
+    p=CACHE.parent
+    if p.is_symlink():raise RuntimeError("Cache symlink")
+    if not p.exists():p.mkdir(mode=0o755);os.chown(p,a.pw_uid,a.pw_gid)
+    st=p.stat()
+    if not stat.S_ISDIR(st.st_mode) or (st.st_uid,st.st_gid)!=(a.pw_uid,a.pw_gid) or stat.S_IMODE(st.st_mode)!=0o755:raise RuntimeError("Unexpected cache permissions")
+    cmd("restorecon","-RF",str(p))
+def fetch():
+    with OPENER.open("http://@@SERVER_IPV4@@:9190/api/panel-harvest",timeout=12) as r:
+        b=r.read(4*1024*1024+1)
+        if len(b)>4*1024*1024:raise RuntimeError("Oversize harvest")
+        return json.loads(b)
+def install():
+    if os.geteuid()!=0 or socket.gethostname().split(".")[0]!="@@SERVICE_NAMESPACE@@":raise RuntimeError("Wrong host")
+    import fcntl
+    with open("/run/solar-clouds-install.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        b=read(OUTLOOK)
+        if blob(b)!=OUTLOOK_BLOB:raise RuntimeError("Outlook installer mismatch")
+        m=types.ModuleType("outlook");exec(compile(b,str(OUTLOOK),"exec"),m.__dict__)
+        base=read(BASE)
+        if sha(base)!=m.BASE:raise RuntimeError("Original server mismatch")
+        expected=m.transform(base);new=transform(expected);old=read(SERVER)
+        if old not in (expected,new):raise RuntimeError("Unknown live analytics server")
+        prior=fetch()
+        if not all(k in prior for k in ("energy_accounting","solar_efficiency","solar_outlook")):raise RuntimeError("Existing accounting/outlook missing")
+        provision();LIB.mkdir(mode=0o755,exist_ok=True)
+        files={LIB/"install_vm.py":Path(__file__).read_bytes(),Path("/etc/systemd/system")/(UNIT+".service"):SERVICE.encode(),Path("/etc/systemd/system")/(UNIT+".timer"):TIMER.encode()}
+        for p,b in files.items():
+            if p.exists() and read(p)!=b:raise RuntimeError("Unexpected existing file "+str(p))
+        for p,b in files.items():
+            if not p.exists():atomic(p,b)
+        cmd("restorecon","-RF",str(LIB),*[str(p) for p in files if p.parent==Path("/etc/systemd/system")])
+        cmd("systemctl","daemon-reload")
+        try:cmd("systemctl","start",UNIT+".service")
+        except subprocess.CalledProcessError:
+            subprocess.run(["journalctl","-u",UNIT+".service","-n","40","--no-pager","-o","cat"],timeout=15);raise
+        if not CACHE.is_file():raise RuntimeError("Cloud cache missing")
+        cmd("systemctl","enable","--now",UNIT+".timer")
+        backup=SERVER.with_name("server.py.before-cloud-imagery-"+sha(expected)[:16])
+        if backup.exists():
+            if read(backup)!=expected:raise RuntimeError("Backup mismatch")
+        else:atomic(backup,expected,0o600)
+        mode=stat.S_IMODE(SERVER.stat().st_mode)
+        try:
+            if old!=new:atomic(SERVER,new,mode,True);cmd("systemctl","restart","@@SERVICE_NAMESPACE@@-studio.service")
+            deadline=time.monotonic()+40
+            while time.monotonic()<deadline:
+                try:
+                    d=fetch();cloud=d.get("cloud_imagery") or {}
+                    if cloud.get("frames") and len(d["solar_outlook"]["hours"])==48 and all(k in d for k in ("energy_accounting","solar_efficiency")):break
+                except (OSError,ValueError,KeyError,TypeError):pass
+                time.sleep(2)
+            else:raise RuntimeError("Cloud API verification failed")
+            if read(SERVER)!=new:raise RuntimeError("Server readback mismatch")
+        except BaseException:
+            if old!=new:atomic(SERVER,old,mode,True);cmd("systemctl","restart","@@SERVICE_NAMESPACE@@-studio.service")
+            raise
+        print("PASS: cloud cache, harvest accounting and solar outlook retained",flush=True)
+        print("Backup:",backup,flush=True)
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("action",choices=("test","collect","install"));a=p.parse_args()
+    if a.action=="collect":collect()
+    else:
+        self_test()
+        if a.action=="install":install()

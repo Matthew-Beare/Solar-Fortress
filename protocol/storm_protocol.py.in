@@ -1,0 +1,78 @@
+"""Storm configuration and private-LAN signed exchange; no electrical I/O."""
+import hashlib,hmac,json,math,re,stat,time
+FIELDS={
+ "forecast_poll_minutes":("Forecast refresh (minutes)",15,5,30),
+ "forecast_window_hours":("Forecast horizon (hours)",48,1,168),
+ "snow_inches":("Snow threshold (inches)",6,.1,48),
+ "snow_window_hours":("Snow accumulation window (hours)",12,1,72),
+ "ice_inches":("Ice threshold (inches)",.25,.01,3),
+ "wind_mph":("Wind threshold (mph)",80,20,150),
+ "buffer_hours":("Charging lead buffer (hours)",4,0,48),
+ "recharge_soc":("Reserve recharge threshold (%)",99,90,99.9),
+ "recovery_hours":("Recovery after storm (hours)",12,0,72),
+ "plan_minutes":("Plan lifetime (minutes)",30,7,60),
+ "learning_min_samples":("Minimum confirmed charging cycles",5,1,100),
+ "learning_history_days":("Charging history lookback (days)",30,7,365),
+ "capacity_ah":("Installed battery bank capacity (Ah; 0 = unknown)",@@CAPACITY_AH@@,0,10000),
+ "charge_amps":("Estimated net grid charging current (A)",30,1,30),
+ "taper_hours":("Additional charging taper allowance (hours)",2,0,48),
+ "manual_hold_hours":("Manual full-charge hold default (hours)",12,1,168),
+ "manual_failsafe_hours":("Manual override failsafe (hours)",168,1,720),
+}
+def defaults():return {"enabled":True,"zip_code":"@@ZIP_CODE@@",**{k:v[1] for k,v in FIELDS.items()}}
+def number(v):return type(v) in (int,float) and math.isfinite(v)
+def validate(v):
+    if not isinstance(v,dict) or set(v)!=set(defaults()) or type(v["enabled"]) is not bool:raise ValueError("Invalid storm configuration")
+    if not isinstance(v["zip_code"],str) or not re.fullmatch(r"[0-9]{5}",v["zip_code"]):raise ValueError("Enter a five-digit US ZIP code")
+    clean={"enabled":v["enabled"],"zip_code":v["zip_code"]}
+    for k,(_,_,lo,hi) in FIELDS.items():
+        x=v[k]
+        if not number(x) or not lo<=x<=hi:raise ValueError("Invalid storm setting: "+k)
+        if k in ("forecast_poll_minutes","plan_minutes","learning_min_samples","learning_history_days") and int(x)!=x:raise ValueError("Whole numbers required: "+k)
+        clean[k]=float(x)
+    if clean["plan_minutes"]<clean["forecast_poll_minutes"]+2:raise ValueError("Plan lifetime must exceed refresh by two minutes")
+    return clean
+def migrate(v):
+    if isinstance(v,dict) and "recharge_soc" not in v:v=dict(v,recharge_soc=99)
+    if isinstance(v,dict) and "zip_code" not in v:
+        legacy=dict(v)
+        lat,lon=legacy.pop("latitude",None),legacy.pop("longitude",None)
+        if lat!=@@LEGACY_LATITUDE@@ or lon!=@@LEGACY_LONGITUDE@@:raise ValueError("Custom coordinates require explicit ZIP migration")
+        legacy["zip_code"]="@@ZIP_CODE@@"
+        if legacy.get("wind_mph")==50:legacy["wind_mph"]=80
+        if legacy.get("capacity_ah")==0:legacy["capacity_ah"]=@@CAPACITY_AH@@
+        return validate(legacy)
+    return validate(v)
+def encode(v):return json.dumps(v,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+def revision(v):return hashlib.sha256(encode(validate(v))).hexdigest()
+def key(path):
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o600:raise RuntimeError("Unsafe sync credential")
+    record=json.loads(path.read_text())
+    if not re.fullmatch(r"[0-9a-f]{64}",record.get("key","")):raise RuntimeError("Invalid sync credential")
+    return hmac.new(bytes.fromhex(record["key"]),b"solar-storm-v1/key",hashlib.sha256).digest()
+def mac(k,direction,stamp,nonce,body):
+    return hmac.new(k,("solar-storm-v1/"+direction+"\n"+str(stamp)+"\n"+nonce+"\n"+hashlib.sha256(body).hexdigest()).encode(),hashlib.sha256).hexdigest()
+def estimate(cfg,soc):
+    if not number(soc) or not 0<=soc<=100 or cfg["capacity_ah"]<=0:return None
+    return round(cfg["capacity_ah"]*(100-soc)/100/cfg["charge_amps"]+cfg["taper_hours"],2)
+def validate_plan(plan,cfg,now):
+    keys={"revision","generated_at","expires_at","mode","charge_start","recovery_until","incident"}
+    if not isinstance(plan,dict) or set(plan)!=keys or plan["revision"]!=revision(cfg) or not cfg["enabled"]:raise ValueError("Plan revision mismatch")
+    g,x=plan["generated_at"],plan["expires_at"]
+    if not number(g) or not number(x) or not now-3600<=g<=now+30 or not now<x<=g+cfg["plan_minutes"]*60 or x-g>3600:raise ValueError("Invalid plan lifetime")
+    if plan["mode"] not in ("normal","storm_precharge","storm_hold"):raise ValueError("Invalid plan mode")
+    a,b=plan["charge_start"],plan["recovery_until"]
+    if a is not None and (not number(a) or not g-14*86400<=a<=g+7*86400):raise ValueError("Invalid charge start")
+    if b is not None and (not number(b) or not now<b<=g+10*86400):raise ValueError("Invalid recovery end")
+    if plan["mode"]!="normal" and b is None:raise ValueError("Missing storm end")
+    if not isinstance(plan["incident"],str) or not re.fullmatch(r"[0-9a-f]{32}|",plan["incident"]):raise ValueError("Invalid incident")
+    return plan
+def usable(record,cfg,now,mono,boot):
+    if not record or not cfg["enabled"]:return None
+    try:
+        p=record["plan"]
+        if record["boot"]!=boot or p["revision"]!=revision(cfg) or not p["generated_at"]-30<=now<p["expires_at"] or not record["received_mono"]<=mono<record["deadline_mono"]:return None
+        if p["mode"]!="normal" and now>=p["recovery_until"]:return None
+        return p
+    except (KeyError,TypeError,ValueError):return None

@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Read Solar Fortress status, write valid telemetry to Influx, expose metrics.
+
+There is deliberately no control endpoint or Victron hardware dependency here.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import http.server
+import ipaddress
+import json
+import logging
+import math
+import pathlib
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+MAX_BODY = 1024 * 1024
+EASTERN = ZoneInfo("America/New_York")
+MISSION_FIELDS = {"solar_power": "solar", "soc": "soc", "ac_output_power": "load"}
+FIELDS = {
+    "soc": "solar_soc_percent",
+    "battery_voltage": "solar_battery_voltage_volts",
+    "battery_current": "solar_battery_current_amperes",
+    "battery_power": "solar_battery_power_watts",
+    "solar_power": "solar_pv_power_watts",
+    "solar_current": "solar_pv_current_amperes",
+    "ac_output_power": "solar_ac_output_power_watts",
+    "ac_input_power": "solar_ac_input_power_watts",
+    "solar_today_yield": "solar_today_yield_kwh",
+    "last_full_charge_seconds": "solar_last_full_charge_age_seconds",
+    "cutoff_soc": "solar_cutoff_soc_percent",
+    "ac_current": "solar_ac_input_current_amperes",
+    "today_max_soc": "solar_today_max_soc_percent",
+    "low_soc_24h": "solar_low_soc_24h_percent",
+    "solar_yield_system": "solar_lifetime_yield_kwh",
+    "solar_seven_day_yield": "solar_seven_day_yield_kwh",
+    "vebus_dc_voltage": "solar_vebus_dc_voltage",
+    "vebus_dc_current": "solar_vebus_dc_current",
+    "vebus_dc_power": "solar_vebus_dc_power",
+    "vebus_system_dc_power": "solar_vebus_system_dc_power",
+    "vebus_system_dc_current": "solar_vebus_system_dc_current",
+    "battery_system_dc_power": "solar_battery_system_dc_power",
+    "vebus_dc_vi_candidate": "solar_vebus_dc_vi_candidate",
+    "mppt_dc_output_candidate": "solar_mppt_dc_output_candidate",
+    "energy_candidate_read_seconds": "solar_energy_candidate_read_seconds",
+    "telemetry_history_error_count": "solar_telemetry_history_error_count",
+}
+BOOL_FIELDS = {
+    "ac_present": "solar_ac_present",
+    "ac_connected": "solar_ac_connected",
+    "grid_charging": "solar_grid_charging",
+    "controller_running": "solar_controller_running",
+    "telemetry_history_error_active": "solar_telemetry_history_error_active",
+}
+LED_KEYS = ("Mains", "Inverter", "Bulk", "Absorption", "Float",
+            "Overload", "LowBattery", "Temperature")
+LED_FIELDS = {"led_" + key.lower(): "solar_vebus_led_" + key.lower() for key in LED_KEYS}
+MPPT_FIELDS = {
+    "power": "solar_mppt_power_watts",
+    "current": "solar_mppt_current_amperes",
+    "pv_voltage": "solar_mppt_pv_voltage_volts",
+    "battery_voltage": "solar_mppt_battery_voltage_volts",
+    "yield_system": "solar_mppt_lifetime_yield_kwh",
+    "state_number": "solar_mppt_state",
+    "mpp_operation_mode": "solar_mppt_operation_mode",
+    "device_off_reason": "solar_mppt_device_off_reason",
+    "error_code": "solar_mppt_error_code",
+    "charge_current_limit": "solar_mppt_charge_current_limit_amperes",
+}
+MPPT_DIAGNOSTIC_BOUNDS = {
+    "mpp_operation_mode": (2, True),
+    "device_off_reason": (4294967295, True),
+    "error_code": (255, True),
+    "charge_current_limit": (1000, False),
+}
+METRIC_FIELDS = {**FIELDS, **BOOL_FIELDS, **LED_FIELDS}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Unexpected HTTP redirect")
+
+
+def validate_config(config):
+    parsed = urllib.parse.urlsplit(config["upstream_url"])
+    if parsed.scheme != "http" or parsed.path != "/api/status" or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("Upstream must be a plain private-IP HTTP /api/status URL")
+    address = ipaddress.ip_address(parsed.hostname or "")
+    allowed = [ipaddress.ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    if address.version != 4 or not any(address in network for network in allowed):
+        raise ValueError("Expected the Venus Pi's private IPv4 address")
+    if parsed.port != 8080:
+        raise ValueError("Expected the existing Solar Fortress API on TCP 8080")
+    for key, minimum, maximum in (("poll_seconds", 1, 60), ("source_max_age_seconds", 5, 300)):
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"{key} must be a number from {minimum} to {maximum}")
+    for key in ("organization", "bucket"):
+        if not isinstance(config[key], str) or not config[key] or len(config[key]) > 80 or any(ord(value) < 32 for value in config[key]):
+            raise ValueError("Invalid Influx organization/bucket")
+    return config
+
+
+def source_epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    if not isinstance(value, str):
+        raise ValueError("Missing source timestamp")
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        # The current Pi dashboard uses YYYY-MM-DD hh:mm:ss AM/PM EST/EDT.
+        pieces = value.rsplit(" ", 1)
+        offset = {"EST": -5, "EDT": -4}.get(pieces[-1])
+        if offset is None:
+            raise ValueError("Unrecognized source timestamp") from None
+        stamp = dt.datetime.strptime(pieces[0], "%Y-%m-%d %I:%M:%S %p").replace(tzinfo=dt.timezone(dt.timedelta(hours=offset)))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=ZoneInfo("America/New_York"))
+    return stamp.timestamp()
+
+
+def validated_sample(payload, now, max_age):
+    if not isinstance(payload, dict) or payload.get("victron_connected") is not True:
+        raise ValueError("Pi reports disconnected Victron telemetry")
+    stamp = source_epoch(payload.get("timestamp"))
+    age = now - stamp
+    if age < -30 or age > max_age:
+        raise ValueError("Source timestamp is stale or ahead of this VM's clock")
+    values = {}
+    for key in FIELDS:
+        value = payload.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            values[key] = float(value)
+    for key in BOOL_FIELDS:
+        if type(payload.get(key)) is bool:
+            values[key] = float(payload[key])
+    leds = payload.get("vebus_leds")
+    if isinstance(leds, dict):
+        for key in LED_KEYS:
+            value = leds.get(key)
+            if type(value) is int and value in (0, 1, 2, 3):
+                values["led_" + key.lower()] = float(value)
+    if "soc" not in values or not 0 <= values["soc"] <= 100:
+        raise ValueError("Missing or invalid battery SOC")
+    if "battery_voltage" not in values or values["battery_voltage"] <= 0:
+        raise ValueError("Missing or invalid battery voltage")
+    return stamp, values
+
+
+def influx_line(stamp, values):
+    # Only the fixed numeric field allowlist above can enter line protocol.
+    fields = ",".join(f"{key}={value!r}" for key, value in sorted(values.items()))
+    return f"solar,source=venus {fields} {int(stamp * 1_000_000_000)}\n".encode()
+
+
+def extra_samples(payload):
+    states = {}
+    for key in ("mode", "ac_policy", "battery_state"):
+        value = payload.get(key)
+        if isinstance(value, str) and 1 <= len(value) <= 48 and all(
+            c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _-" for c in value
+        ):
+            states[key] = value
+    chargers = payload.get("solar_chargers")
+    mppts = {}
+    seen = set()
+    if isinstance(chargers, list) and len(chargers) <= 32:
+        for charger in chargers:
+            if not isinstance(charger, dict):
+                continue
+            instance = charger.get("instance")
+            if type(instance) is not int or not 0 <= instance < 9999:
+                continue
+            if instance in seen:
+                mppts.pop(instance, None)
+                continue
+            seen.add(instance)
+            values = {}
+            for key in MPPT_FIELDS:
+                value = charger.get(key)
+                if type(value) in (int, float) and math.isfinite(value):
+                    if key in MPPT_DIAGNOSTIC_BOUNDS:
+                        maximum, integral = MPPT_DIAGNOSTIC_BOUNDS[key]
+                        if not 0 <= value <= maximum or (integral and int(value) != value):
+                            continue
+                    values[key] = float(value)
+            if values:
+                mppts[instance] = values
+    return states, mppts
+
+
+def influx_batch(stamp, values, states, mppts):
+    point = influx_line(stamp, values)
+    ts = int(stamp * 1_000_000_000)
+    if states:
+        fields = ",".join(f"{key}={json.dumps(value)}" for key, value in sorted(states.items()))
+        point += f"solar_state,source=venus {fields} {ts}\n".encode()
+    for instance, readings in sorted(mppts.items()):
+        fields = ",".join(f"{key}={value!r}" for key, value in sorted(readings.items()))
+        point += f"solar_mppt,source=venus,instance={instance} {fields} {ts}\n".encode()
+    return point
+
+
+def mission_window(selection, now_ms):
+    if selection == "24h":
+        return now_ms - 86_400_000, now_ms
+    today = dt.datetime.fromtimestamp(now_ms / 1000, EASTERN).date()
+    midnight = dt.datetime.combine(today, dt.time.min, EASTERN)
+    tomorrow = dt.datetime.combine(today + dt.timedelta(days=1), dt.time.min, EASTERN)
+    return int(midnight.timestamp() * 1000), int(tomorrow.timestamp() * 1000)
+
+
+def mission_samples(body, start_ms, now_ms):
+    rows = csv.DictReader(line for line in body.decode().splitlines()
+                          if line.strip() and not line.startswith("#"))
+    samples = []
+    for row in rows:
+        if not row.get("_time") or row["_time"] == "_time":
+            continue
+        stamp = int(source_epoch(row["_time"]) * 1000)
+        if not start_ms <= stamp <= now_ms:
+            continue
+        sample = {"t": stamp}
+        for field, output in MISSION_FIELDS.items():
+            raw = row.get(field)
+            value = float(raw) if raw else None
+            sample[output] = value if value is not None and math.isfinite(value) else None
+        if any(sample[field] is not None for field in MISSION_FIELDS.values()):
+            samples.append(sample)
+    return samples
+
+
+class Collector:
+    def __init__(self, config, opener=None):
+        self.config = validate_config(config)
+        self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.state = {"upstream_connected": False, "influx_write_ok": False, "last_sample_epoch": None, "error": "Waiting for the first Pi sample", "values": {}, "states": {}, "mppts": {}, "poll_errors": 0, "write_errors": 0}
+        self.last_log = 0.0
+        self.last_message = None
+        self.mission_lock = threading.Lock()
+        self.mission_cache = {}
+
+    def request(self, req, timeout=2):
+        with self.opener.open(req, timeout=timeout) as response:
+            body = response.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                raise ValueError("Response exceeds the telemetry size limit")
+            return body
+
+    def mission_history(self, selection):
+        with self.mission_lock:
+            now_ms = int(time.time() * 1000)
+            start, end = mission_window(selection, now_ms)
+            expires, cached = self.mission_cache.get(selection, (0, None))
+            if (cached and time.monotonic() < expires
+                    and (selection == "24h" or cached["start_ms"] == start)):
+                return {**cached, "pi_connected": self.snapshot()["upstream_connected"]}
+            settings = self.config["mission_control"]
+            token = pathlib.Path(settings["read_token_file"]).read_text().strip()
+            if not token:
+                raise ValueError("Missing history read token")
+            query = (settings["query"]
+                     .replace("v.timeRangeStart", f"time(v: {start * 1_000_000})")
+                     .replace("v.timeRangeStop", f"time(v: {now_ms * 1_000_000 + 1})")
+                     .replace("v.windowPeriod", "1m"))
+            url = "http://127.0.0.1:8086/api/v2/query?" + urllib.parse.urlencode(
+                {"org": self.config["organization"]})
+            req = urllib.request.Request(url, method="POST",
+                                         data=json.dumps({"query": query, "type": "flux"}).encode(),
+                                         headers={"Authorization": "Token " + token,
+                                                  "Content-Type": "application/json"})
+            samples = mission_samples(self.request(req, timeout=10), start, now_ms)
+            record = {"range": selection, "start_ms": start, "end_ms": end,
+                      "generated_ms": now_ms, "sample_end_ms": samples[-1]["t"] if samples else None,
+                      "samples": samples}
+            self.mission_cache[selection] = (time.monotonic() + 60, record)
+            return {**record, "pi_connected": self.snapshot()["upstream_connected"]}
+
+    def poll(self, now=None):
+        now = time.time() if now is None else now
+        try:
+            body = self.request(urllib.request.Request(self.config["upstream_url"], headers={"Accept": "application/json"}, method="GET"))
+            payload = json.loads(body)
+            stamp, values = validated_sample(payload, now, float(self.config["source_max_age_seconds"]))
+            states, mppts = extra_samples(payload)
+        except Exception as exc:
+            with self.lock:
+                self.state.update(upstream_connected=False, influx_write_ok=False, values={}, states={}, mppts={}, error=f"{type(exc).__name__}: {exc}")
+                self.state["poll_errors"] += 1
+            return
+        with self.lock:
+            self.state.update(upstream_connected=True, last_sample_epoch=stamp, values=values, states=states, mppts=mppts, error=None)
+        try:
+            token = pathlib.Path(self.config["write_token_file"]).read_text().strip()
+            if not token:
+                raise ValueError("Missing database write token")
+            query = urllib.parse.urlencode({"org": self.config["organization"], "bucket": self.config["bucket"], "precision": "ns"})
+            req = urllib.request.Request("http://127.0.0.1:8086/api/v2/write?" + query, data=influx_batch(stamp, values, states, mppts), headers={"Authorization": "Token " + token, "Content-Type": "text/plain"}, method="POST")
+            self.request(req)
+            with self.lock:
+                self.state["influx_write_ok"] = True
+        except Exception as exc:
+            with self.lock:
+                self.state.update(influx_write_ok=False, error=f"Database write failed ({type(exc).__name__})")
+                self.state["write_errors"] += 1
+
+    def snapshot(self):
+        with self.lock:
+            state = dict(self.state)
+            state["values"] = dict(self.state["values"])
+            state["states"] = dict(self.state["states"])
+            state["mppts"] = {key: dict(value) for key, value in self.state["mppts"].items()}
+        age = None if state["last_sample_epoch"] is None else max(0, time.time() - state["last_sample_epoch"])
+        state["sample_age_seconds"] = age
+        if age is None or age > self.config["source_max_age_seconds"]:
+            state["upstream_connected"] = False
+            state["influx_write_ok"] = False
+            state["values"] = {}
+            state["states"] = {}
+            state["mppts"] = {}
+            if not state["error"]:
+                state["error"] = "Waiting for fresh Pi telemetry"
+        return state
+
+    def metrics(self):
+        state = self.snapshot()
+        entries = [
+            ("solar_upstream_connected", "gauge", int(state["upstream_connected"])),
+            ("solar_influxdb_write_ok", "gauge", int(state["influx_write_ok"])),
+            ("solar_telemetry_age_seconds", "gauge", "NaN" if state["sample_age_seconds"] is None else state["sample_age_seconds"]),
+            ("solar_collector_poll_errors_total", "counter", state["poll_errors"]),
+            ("solar_collector_write_errors_total", "counter", state["write_errors"]),
+        ]
+        entries.extend((METRIC_FIELDS[key], "gauge", value) for key, value in state["values"].items())
+        output = "".join(f"# TYPE {name} {kind}\n{name} {value}\n" for name, kind, value in entries)
+        for key, name in MPPT_FIELDS.items():
+            readings = [(instance, fields[key]) for instance, fields in sorted(state["mppts"].items()) if key in fields]
+            if readings:
+                output += f"# TYPE {name} gauge\n"
+                output += "".join(f'{name}{{instance="{instance}"}} {value}\n' for instance, value in readings)
+        return output.encode()
+
+    def run(self):
+        while not self.stop.is_set():
+            started = time.monotonic()
+            self.poll()
+            state = self.snapshot()
+            message = state["error"] or "Pi telemetry connected; Influx writes succeeding"
+            if message != self.last_message or time.monotonic() - self.last_log > 60:
+                logging.info("%s", message)
+                self.last_message, self.last_log = message, time.monotonic()
+            self.stop.wait(max(0.05, float(self.config["poll_seconds"]) - (time.monotonic() - started)))
+
+
+def handler_for(collector):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/metrics":
+                body, content_type = collector.metrics(), "text/plain; version=0.0.4; charset=utf-8"
+            elif path in ("/health", "/api/status"):
+                body = json.dumps({"service": "online", **collector.snapshot()}).encode()
+                content_type = "application/json"
+            elif collector.config.get("mission_control") and path == "/mission-control":
+                try:
+                    body = pathlib.Path(collector.config["mission_control"]["page"]).read_bytes()
+                except OSError:
+                    self.send_error(503, "Mission Control is unavailable")
+                    return
+                content_type = "text/html; charset=utf-8"
+            elif (collector.config.get("mission_control")
+                  and path == "/api/mission-history"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                selected = query.get("range", ["today"])
+                if selected not in (["today"], ["24h"]):
+                    self.send_error(400, "Expected a today or 24h history range")
+                    return
+                try:
+                    body = json.dumps(collector.mission_history(selected[0]), allow_nan=False).encode()
+                except (OSError, ValueError, KeyError):
+                    self.send_error(503, "Recorded Solar history is unavailable")
+                    return
+                content_type = "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                                 "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="/etc/@@SERVICE_NAMESPACE@@/collector.json")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    collector = Collector(json.loads(pathlib.Path(args.config).read_text()))
+    if args.check:
+        print("Collector configuration is valid.")
+        return
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    worker = threading.Thread(target=collector.run, daemon=True)
+    worker.start()
+    http.server.ThreadingHTTPServer(("127.0.0.1", 9180), handler_for(collector)).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
