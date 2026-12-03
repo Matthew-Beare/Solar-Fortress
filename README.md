@@ -4,6 +4,27 @@ A distributed Python energy-management system for Victron MultiPlus-II, SmartShu
 
 **Source preview — December 2026.** Derived from a running installation, with site information removed. This is not a commissioned or reproducible hardware release. Do not overwrite a working controller with this tree.
 
+<!-- CORONA-SCREENSHOTS -->
+## Live installation screenshots
+
+Actual December 3, 2026 captures of the advanced Mission Control interface, before the Corona branding update. These show historical installation telemetry, not a live feed or simulated UI.
+
+### Energy command center
+
+![Live electrical overview and power flow](docs/screenshots/overview.webp)
+
+### Telemetry and solar forecast
+
+![Recorded telemetry and 48-hour solar outlook](docs/screenshots/forecast.png)
+
+### Satellite imagery and diagnostics
+
+![Regional NOAA imagery and electrical diagnostics](docs/screenshots/satellite.webp)
+
+### Equipment and system health
+
+![Battery, inverter, MPPT and controller diagnostics](docs/screenshots/system-health.webp)
+
 ## Architecture
 
 | Component | Responsibilities | Runtime |
